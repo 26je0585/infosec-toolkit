@@ -2,6 +2,8 @@
 from pathlib import Path
 from typing import Any
 
+from PIL import ExifTags, Image, ImageStat, UnidentifiedImageError
+
 from ...core.plugin_interface import BasePlugin
 
 
@@ -16,10 +18,126 @@ class ImagePlugin(BasePlugin):
     def supported_formats(self) -> tuple[str, ...]:
         return ("png", "bmp")
 
+    @staticmethod
+    def _make_json_safe(value: Any) -> Any:
+        """Convert metadata values into JSON-compatible values."""
+
+        if isinstance(value, bytes):
+            return f"[binary data: {len(value)} bytes]"
+
+        if isinstance(value, (tuple, list)):
+            return [
+                ImagePlugin._make_json_safe(item)
+                for item in value
+            ]
+
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            return value
+
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return str(value)
+
     def analyze(self, carrier_path: Path) -> dict[str, Any]:
-        raise NotImplementedError(
-            "Image analysis will be implemented in the image forensics phase."
-        )
+        """Inspect image properties, metadata and channel statistics."""
+
+        if not carrier_path.exists():
+            raise FileNotFoundError(f"File not found: {carrier_path}")
+
+        if not carrier_path.is_file():
+            raise ValueError("The supplied path is not a file.")
+
+        try:
+            with Image.open(carrier_path) as image:
+                image.load()
+
+                image_format = (image.format or "").lower()
+
+                if image_format not in self.supported_formats:
+                    raise ValueError(
+                        "The file is not a supported PNG or BMP image."
+                    )
+
+                width, height = image.size
+                original_mode = image.mode
+                has_transparency = (
+                    "A" in image.getbands()
+                    or "transparency" in image.info
+                )
+
+                # Collect available EXIF metadata.
+                exif_metadata = {}
+
+                for tag_id, value in image.getexif().items():
+                    tag_name = ExifTags.TAGS.get(
+                        tag_id, str(tag_id)
+                    )
+
+                    # Do not include precise GPS metadata in the report.
+                    if tag_name in {"GPSInfo", "MakerNote"}:
+                        continue
+
+                    exif_metadata[tag_name] = (
+                        self._make_json_safe(value)
+                    )
+
+                metadata_fields = set(image.info.keys())
+                metadata_fields.update(exif_metadata.keys())
+
+                # Convert pixels to consistent 8-bit color channels.
+                analysis_image = (
+                    image.convert("RGBA")
+                    if has_transparency
+                    else image.convert("RGB")
+                )
+
+                channel_results = {}
+
+                for channel_name in analysis_image.getbands():
+                    channel = analysis_image.getchannel(channel_name)
+
+                    statistics = ImageStat.Stat(channel)
+                    minimum, maximum = channel.getextrema()
+                    histogram = channel.histogram()
+
+                    even_count = sum(histogram[0::2])
+                    odd_count = sum(histogram[1::2])
+
+                    channel_results[channel_name] = {
+                        "minimum": minimum,
+                        "maximum": maximum,
+                        "mean": round(statistics.mean[0], 3),
+                        "standard_deviation": round(
+                            statistics.stddev[0], 3
+                        ),
+                        "lsb_parity": {
+                            "even_values": even_count,
+                            "odd_values": odd_count,
+                        },
+                    }
+
+                return {
+                    "file_name": carrier_path.name,
+                    "format": image_format,
+                    "file_size_bytes": carrier_path.stat().st_size,
+                    "width": width,
+                    "height": height,
+                    "pixel_count": width * height,
+                    "original_mode": original_mode,
+                    "analysis_mode": analysis_image.mode,
+                    "has_transparency": has_transparency,
+                    "metadata": {
+                        "available_fields": sorted(metadata_fields),
+                        "exif": exif_metadata,
+                    },
+                    "channels": channel_results,
+                }
+
+        except UnidentifiedImageError as error:
+            raise ValueError(
+                "The file is not a valid readable image."
+            ) from error
 
     def embed(
         self,
@@ -29,7 +147,7 @@ class ImagePlugin(BasePlugin):
         password: str | None = None,
     ) -> Path:
         raise NotImplementedError(
-            "Image embedding will be implemented in the steganography phase."
+            "Image embedding will be implemented in a later phase."
         )
 
     def extract(
@@ -39,5 +157,5 @@ class ImagePlugin(BasePlugin):
         password: str | None = None,
     ) -> Path:
         raise NotImplementedError(
-            "Image extraction will be implemented in the steganography phase."
+            "Image extraction will be implemented in a later phase."
         )

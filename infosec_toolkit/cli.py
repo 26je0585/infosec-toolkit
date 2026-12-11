@@ -1,5 +1,6 @@
 
 import argparse
+import json
 from pathlib import Path
 
 from .core.file_detector import FileDetector
@@ -14,7 +15,13 @@ def main() -> None:
     parser.add_argument(
         "file",
         type=Path,
-        help="Path of the file to identify and analyze",
+        help="Path of the image to analyze",
+    )
+
+    parser.add_argument(
+        "--report",
+        type=Path,
+        help="Optional path to save the JSON analysis report",
     )
 
     args = parser.parse_args()
@@ -38,7 +45,31 @@ def main() -> None:
 
         print(f"Selected plugin: {plugin.name}")
 
-    except (FileNotFoundError, ValueError, ImportError) as error:
+        findings = plugin.analyze(args.file)
+
+        report_json = json.dumps(
+            findings,
+            indent=2,
+            ensure_ascii=False,
+        )
+
+        print("\nImage analysis report:")
+        print(report_json)
+
+        if args.report:
+            args.report.parent.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+            args.report.write_text(
+                report_json,
+                encoding="utf-8",
+            )
+
+            print(f"\nReport saved to: {args.report}")
+
+    except (FileNotFoundError, ValueError, ImportError, OSError) as error:
         parser.error(str(error))
 
 

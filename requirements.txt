@@ -1,1 +1,3 @@
-# Core implementation currently uses Python standard library.
+
+Pillow>=10.0.0
+pytest>=8.0.0
