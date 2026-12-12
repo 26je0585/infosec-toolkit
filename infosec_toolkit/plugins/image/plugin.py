@@ -39,6 +39,29 @@ class ImagePlugin(BasePlugin):
         except (TypeError, ValueError):
             return str(value)
 
+    @staticmethod
+    def _analyze_bit_planes(histogram: list[int]) -> dict[str, Any]:
+        """Count zero and one bits at each of the 8 bit positions."""
+
+        total_pixels = sum(histogram)
+        bit_plane_results = {}
+
+        for bit_position in range(8):
+            one_count = sum(
+                count
+                for pixel_value, count in enumerate(histogram)
+                if pixel_value & (1 << bit_position)
+            )
+
+            zero_count = total_pixels - one_count
+
+            bit_plane_results[f"bit_{bit_position}"] = {
+                "zero_count": zero_count,
+                "one_count": one_count,
+            }
+
+        return bit_plane_results
+
     def analyze(self, carrier_path: Path) -> dict[str, Any]:
         """Inspect image properties, metadata and channel statistics."""
 
@@ -61,12 +84,12 @@ class ImagePlugin(BasePlugin):
 
                 width, height = image.size
                 original_mode = image.mode
+
                 has_transparency = (
                     "A" in image.getbands()
                     or "transparency" in image.info
                 )
 
-                # Collect available EXIF metadata.
                 exif_metadata = {}
 
                 for tag_id, value in image.getexif().items():
@@ -74,7 +97,6 @@ class ImagePlugin(BasePlugin):
                         tag_id, str(tag_id)
                     )
 
-                    # Do not include precise GPS metadata in the report.
                     if tag_name in {"GPSInfo", "MakerNote"}:
                         continue
 
@@ -85,7 +107,6 @@ class ImagePlugin(BasePlugin):
                 metadata_fields = set(image.info.keys())
                 metadata_fields.update(exif_metadata.keys())
 
-                # Convert pixels to consistent 8-bit color channels.
                 analysis_image = (
                     image.convert("RGBA")
                     if has_transparency
@@ -104,6 +125,8 @@ class ImagePlugin(BasePlugin):
                     even_count = sum(histogram[0::2])
                     odd_count = sum(histogram[1::2])
 
+                    bit_planes = self._analyze_bit_planes(histogram)
+
                     channel_results[channel_name] = {
                         "minimum": minimum,
                         "maximum": maximum,
@@ -115,6 +138,7 @@ class ImagePlugin(BasePlugin):
                             "even_values": even_count,
                             "odd_values": odd_count,
                         },
+                        "bit_planes": bit_planes,
                     }
 
                 return {
