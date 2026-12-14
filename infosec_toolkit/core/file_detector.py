@@ -9,7 +9,6 @@ class FileDetector:
         "png": (b"\x89PNG\r\n\x1a\n", 0),
         "bmp": (b"BM", 0),
         "pdf": (b"%PDF-", 0),
-        "wav": (b"RIFF", 0),
         "zip": (b"PK\x03\x04", 0),
     }
 
@@ -24,6 +23,10 @@ class FileDetector:
 
         with file_path.open("rb") as file:
             header = file.read(16)
+
+        # A WAV file has RIFF at the beginning and WAVE at byte 8.
+        if header[:4] == b"RIFF" and header[8:12] == b"WAVE":
+            return "wav"
 
         for file_format, (signature, offset) in self.SIGNATURES.items():
             if header[offset:offset + len(signature)] == signature:

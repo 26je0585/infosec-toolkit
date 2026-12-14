@@ -22,6 +22,35 @@ def test_detect_bmp(tmp_path):
     assert detector.detect(file_path) == "bmp"
 
 
+def test_detect_wav(tmp_path):
+    file_path = tmp_path / "test.wav"
+
+    file_path.write_bytes(
+        b"RIFF"
+        + (4).to_bytes(4, "little")
+        + b"WAVE"
+    )
+
+    detector = FileDetector()
+
+    assert detector.detect(file_path) == "wav"
+
+
+def test_reject_non_wav_riff_file(tmp_path):
+    file_path = tmp_path / "test.avi"
+
+    file_path.write_bytes(
+        b"RIFF"
+        + (4).to_bytes(4, "little")
+        + b"AVI "
+    )
+
+    detector = FileDetector()
+
+    with pytest.raises(ValueError):
+        detector.detect(file_path)
+
+
 def test_unsupported_file(tmp_path):
     file_path = tmp_path / "test.txt"
     file_path.write_text("Hello")

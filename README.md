@@ -1,16 +1,19 @@
-
 # Multi-Format Steganography and Digital Forensics Toolkit
 
 A Python-based toolkit for identifying, analyzing and processing digital media through a modular plugin architecture.
 
 ## Current Features
 
-- Automatic PNG and BMP format identification
+- Automatic PNG, BMP, PDF, WAV and ZIP format identification
 - Dynamic plugin discovery
 - Image metadata inspection
 - Image dimensions and pixel count
 - RGB/RGBA channel statistics
-- Basic LSB parity distribution analysis
+- LSB parity distribution analysis
+- Eight-bit bit-plane analysis
+- File header inspection and signature validation
+- PNG end-chunk analysis
+- BMP and WAV declared-size checks for appended bytes
 - JSON analysis reports
 - Command-line interface
 
@@ -65,8 +68,11 @@ python -m pytest -v
 
 ## Project Status
 
-Core architecture and initial PNG/BMP image analysis implemented.
+Core architecture, dynamic plugin discovery, PNG/BMP image analysis, bit-plane analysis and initial file-header analysis implemented.
 
-## Note
+## Notes
 
-LSB parity statistics are basic forensic observations. They do not independently prove that an image contains hidden data.
+- LSB parity and bit-plane statistics are forensic observations. They do not independently prove that an image contains hidden data.
+- Appended-data checks identify file-size or end-marker inconsistencies. Extra bytes do not necessarily indicate hidden information.
+- PDF and ZIP format identification is implemented, but their format-specific appended-data analysis is not yet implemented.
+- Image embedding and extraction will be implemented in a later phase.

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from .core.file_detector import FileDetector
+from .core.header_analyzer import HeaderAnalyzer
 from .core.plugin_manager import PluginManager
 
 
@@ -27,6 +28,7 @@ def main() -> None:
     args = parser.parse_args()
 
     detector = FileDetector()
+    header_analyzer = HeaderAnalyzer()
     manager = PluginManager()
 
     try:
@@ -34,10 +36,24 @@ def main() -> None:
 
         print(f"\nDetected format: {detected_format.upper()}")
 
+        header_findings = header_analyzer.analyze(
+            args.file,
+            detected_format,
+        )
+
+        print("\nHeader analysis:")
+        print(
+            json.dumps(
+                header_findings,
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+
         manager.discover_plugins()
 
         print(
-            "Supported plugin formats:",
+            "\nSupported plugin formats:",
             ", ".join(manager.get_supported_formats()) or "None",
         )
 
@@ -46,6 +62,9 @@ def main() -> None:
         print(f"Selected plugin: {plugin.name}")
 
         findings = plugin.analyze(args.file)
+
+        # Add the header findings to the existing image report.
+        findings["header_analysis"] = header_findings
 
         report_json = json.dumps(
             findings,
