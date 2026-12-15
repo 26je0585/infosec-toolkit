@@ -17,7 +17,7 @@ def main() -> None:
     parser.add_argument(
         "file",
         type=Path,
-        help="Path of the image to analyze",
+        help="Path of the supported media file to analyze",
     )
 
     parser.add_argument(
@@ -59,10 +59,8 @@ def main() -> None:
 
         findings = plugin.analyze(args.file)
 
-        # Include the existing header analysis.
         findings["header_analysis"] = header_findings
 
-        # Include optional external metadata analysis.
         external_metadata = exiftool_analyzer.analyze(args.file)
         findings["external_metadata"] = external_metadata
 
@@ -79,7 +77,7 @@ def main() -> None:
             ensure_ascii=False,
         )
 
-        print("\nImage analysis report:")
+        print("\nMedia analysis report:")
         print(report_json)
 
         if args.report:

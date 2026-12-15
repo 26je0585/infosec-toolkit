@@ -1,3 +1,4 @@
+
 # Multi-Format Steganography and Digital Forensics Toolkit
 
 A Python-based toolkit for identifying, analyzing and processing digital media through a modular plugin architecture.
@@ -13,6 +14,9 @@ A Python-based toolkit for identifying, analyzing and processing digital media t
 - RGB/RGBA channel statistics
 - LSB parity distribution analysis
 - Eight-bit bit-plane analysis
+- WAV audio properties and PCM validation
+- Audio channel count, sample rate and sample width analysis
+- Audio frame count and duration calculation
 - File header inspection and signature validation
 - PNG end-chunk analysis
 - BMP and WAV declared-size checks for appended bytes
@@ -23,6 +27,7 @@ A Python-based toolkit for identifying, analyzing and processing digital media t
 
 - Python 3.12
 - Pillow
+- Python wave module
 - ExifTool (optional external utility)
 - argparse
 - importlib
@@ -54,16 +59,24 @@ python -m pip install -r requirements.txt
 
 ExifTool is optional. If installed, the toolkit uses it for additional metadata analysis.
 
-## Run Image Analysis
+## Run Analysis
+
+Analyze an image:
 
 ```bash
 python -m infosec_toolkit.cli samples/sample.png
 ```
 
-Save the report as JSON:
+Analyze a WAV audio file:
 
 ```bash
-python -m infosec_toolkit.cli samples/sample.png --report reports/sample_analysis.json
+python -m infosec_toolkit.cli samples/sample.wav
+```
+
+Save a report as JSON:
+
+```bash
+python -m infosec_toolkit.cli samples/sample.wav --report reports/sample_audio_analysis.json
 ```
 
 ## Run Tests
@@ -74,7 +87,7 @@ python -m pytest -v
 
 ## Project Status
 
-Core architecture, dynamic plugin discovery, PNG/BMP image analysis, bit-plane analysis, initial file-header analysis and optional ExifTool metadata integration implemented.
+Core architecture, dynamic plugin discovery, PNG/BMP image analysis, bit-plane analysis, initial file-header analysis, optional ExifTool metadata integration and basic WAV audio analysis implemented.
 
 ## Notes
 
@@ -82,5 +95,6 @@ Core architecture, dynamic plugin discovery, PNG/BMP image analysis, bit-plane a
 - Appended-data checks identify file-size or end-marker inconsistencies. Extra bytes do not necessarily indicate hidden information.
 - GPS and MakerNotes metadata are excluded from the external metadata report.
 - ExifTool is optional. The toolkit continues to operate if it is unavailable.
+- WAV analysis currently covers basic uncompressed PCM properties. Audio sample, frequency and anomaly analysis will be added in later stages.
 - PDF and ZIP format identification is implemented, but their format-specific analysis is not yet implemented.
-- Image embedding and extraction will be implemented in a later phase.
+- Image and audio embedding and extraction will be implemented in a later phase.
