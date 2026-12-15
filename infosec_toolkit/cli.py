@@ -3,6 +3,7 @@ import argparse
 import json
 from pathlib import Path
 
+from .core.exiftool_analyzer import ExifToolAnalyzer
 from .core.file_detector import FileDetector
 from .core.header_analyzer import HeaderAnalyzer
 from .core.plugin_manager import PluginManager
@@ -29,6 +30,7 @@ def main() -> None:
 
     detector = FileDetector()
     header_analyzer = HeaderAnalyzer()
+    exiftool_analyzer = ExifToolAnalyzer()
     manager = PluginManager()
 
     try:
@@ -42,13 +44,7 @@ def main() -> None:
         )
 
         print("\nHeader analysis:")
-        print(
-            json.dumps(
-                header_findings,
-                indent=2,
-                ensure_ascii=False,
-            )
-        )
+        print(json.dumps(header_findings, indent=2, ensure_ascii=False))
 
         manager.discover_plugins()
 
@@ -63,8 +59,19 @@ def main() -> None:
 
         findings = plugin.analyze(args.file)
 
-        # Add the header findings to the existing image report.
+        # Include the existing header analysis.
         findings["header_analysis"] = header_findings
+
+        # Include optional external metadata analysis.
+        external_metadata = exiftool_analyzer.analyze(args.file)
+        findings["external_metadata"] = external_metadata
+
+        print("\nExifTool status:", external_metadata["status"])
+
+        if external_metadata["status"] == "completed":
+            print("ExifTool metadata analysis completed.")
+        else:
+            print(external_metadata["message"])
 
         report_json = json.dumps(
             findings,

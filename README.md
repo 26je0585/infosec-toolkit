@@ -6,7 +6,9 @@ A Python-based toolkit for identifying, analyzing and processing digital media t
 
 - Automatic PNG, BMP, PDF, WAV and ZIP format identification
 - Dynamic plugin discovery
-- Image metadata inspection
+- Image metadata inspection using Pillow
+- Optional external metadata analysis using ExifTool
+- GPS and MakerNotes exclusion from external metadata reports
 - Image dimensions and pixel count
 - RGB/RGBA channel statistics
 - LSB parity distribution analysis
@@ -21,8 +23,10 @@ A Python-based toolkit for identifying, analyzing and processing digital media t
 
 - Python 3.12
 - Pillow
+- ExifTool (optional external utility)
 - argparse
 - importlib
+- subprocess
 - pytest
 
 ## Project Structure
@@ -48,6 +52,8 @@ Install dependencies:
 python -m pip install -r requirements.txt
 ```
 
+ExifTool is optional. If installed, the toolkit uses it for additional metadata analysis.
+
 ## Run Image Analysis
 
 ```bash
@@ -68,11 +74,13 @@ python -m pytest -v
 
 ## Project Status
 
-Core architecture, dynamic plugin discovery, PNG/BMP image analysis, bit-plane analysis and initial file-header analysis implemented.
+Core architecture, dynamic plugin discovery, PNG/BMP image analysis, bit-plane analysis, initial file-header analysis and optional ExifTool metadata integration implemented.
 
 ## Notes
 
 - LSB parity and bit-plane statistics are forensic observations. They do not independently prove that an image contains hidden data.
 - Appended-data checks identify file-size or end-marker inconsistencies. Extra bytes do not necessarily indicate hidden information.
-- PDF and ZIP format identification is implemented, but their format-specific appended-data analysis is not yet implemented.
+- GPS and MakerNotes metadata are excluded from the external metadata report.
+- ExifTool is optional. The toolkit continues to operate if it is unavailable.
+- PDF and ZIP format identification is implemented, but their format-specific analysis is not yet implemented.
 - Image embedding and extraction will be implemented in a later phase.
