@@ -17,6 +17,12 @@ A Python-based toolkit for identifying, analyzing and processing digital media t
 - WAV audio properties and PCM validation
 - Audio channel count, sample rate and sample width analysis
 - Audio frame count and duration calculation
+- Audio minimum, maximum, mean and RMS amplitude analysis
+- Audio peak and exact-zero sample statistics
+- Zero-crossing rate analysis
+- Dominant frequency and spectral centroid analysis
+- Separate signal analysis for stereo channels
+- 8-bit, 16-bit, 24-bit and 32-bit PCM sample decoding
 - File header inspection and signature validation
 - PNG end-chunk analysis
 - BMP and WAV declared-size checks for appended bytes
@@ -27,6 +33,7 @@ A Python-based toolkit for identifying, analyzing and processing digital media t
 
 - Python 3.12
 - Pillow
+- NumPy
 - Python wave module
 - ExifTool (optional external utility)
 - argparse
@@ -73,10 +80,10 @@ Analyze a WAV audio file:
 python -m infosec_toolkit.cli samples/sample.wav
 ```
 
-Save a report as JSON:
+Save an audio report as JSON:
 
 ```bash
-python -m infosec_toolkit.cli samples/sample.wav --report reports/sample_audio_analysis.json
+python -m infosec_toolkit.cli samples/sample.wav --report reports/day7_audio_analysis.json
 ```
 
 ## Run Tests
@@ -87,7 +94,7 @@ python -m pytest -v
 
 ## Project Status
 
-Core architecture, dynamic plugin discovery, PNG/BMP image analysis, bit-plane analysis, initial file-header analysis, optional ExifTool metadata integration and basic WAV audio analysis implemented.
+Core architecture, dynamic plugin discovery, PNG/BMP image analysis, bit-plane analysis, initial file-header analysis, optional ExifTool metadata integration, basic WAV audio analysis and PCM signal analysis implemented.
 
 ## Notes
 
@@ -95,6 +102,8 @@ Core architecture, dynamic plugin discovery, PNG/BMP image analysis, bit-plane a
 - Appended-data checks identify file-size or end-marker inconsistencies. Extra bytes do not necessarily indicate hidden information.
 - GPS and MakerNotes metadata are excluded from the external metadata report.
 - ExifTool is optional. The toolkit continues to operate if it is unavailable.
-- WAV analysis currently covers basic uncompressed PCM properties. Audio sample, frequency and anomaly analysis will be added in later stages.
+- Audio signal statistics describe decoded PCM samples. They do not independently prove hidden information or tampering.
+- Frequency estimates depend on the sample rate and number of audio samples.
+- WAV analysis currently supports uncompressed PCM audio.
 - PDF and ZIP format identification is implemented, but their format-specific analysis is not yet implemented.
 - Image and audio embedding and extraction will be implemented in a later phase.
