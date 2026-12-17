@@ -1,0 +1,18 @@
+INFosec Toolkit — Days 8–11
+
+Files included (complete contents):
+- requirements.txt
+- infosec_toolkit/core/audio_forensics.py
+- infosec_toolkit/plugins/audio/plugin.py
+- infosec_toolkit/plugins/document/__init__.py
+- infosec_toolkit/plugins/document/text_analysis.py
+- infosec_toolkit/plugins/document/plugin.py
+- infosec_toolkit/core/file_detector.py
+- infosec_toolkit/core/header_analyzer.py
+- tests/test_audio_forensics.py
+- tests/test_file_detector.py
+- tests/test_header_analyzer.py
+- tests/test_document_plugin.py
+- README.md
+
+Extract this ZIP into the root of your existing infosec-toolkit repository and allow the listed files to be replaced. Do not replace your entire repository; this is an overlay containing only files changed or added in this batch.

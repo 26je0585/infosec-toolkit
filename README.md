@@ -1,49 +1,40 @@
-
 # Multi-Format Steganography and Digital Forensics Toolkit
 
-A Python-based toolkit for identifying, analyzing and processing digital media through a modular plugin architecture.
+A Python-based toolkit for identifying and analyzing digital media through a modular plugin architecture. The current implementation focuses on read-only inspection and forensic indicators.
 
 ## Current Features
 
-- Automatic PNG, BMP, PDF, WAV and ZIP format identification
-- Dynamic plugin discovery
+- Automatic detection of PNG, BMP, PDF, WAV, DOCX, ZIP and UTF-8 / BOM-marked UTF-16 text files
+- Dynamic plugin discovery by supported file format
 - Image metadata inspection using Pillow
 - Optional external metadata analysis using ExifTool
-- GPS and MakerNotes exclusion from external metadata reports
-- Image dimensions and pixel count
-- RGB/RGBA channel statistics
-- LSB parity distribution analysis
-- Eight-bit bit-plane analysis
-- WAV audio properties and PCM validation
-- Audio channel count, sample rate and sample width analysis
-- Audio frame count and duration calculation
-- Audio minimum, maximum, mean and RMS amplitude analysis
-- Audio peak and exact-zero sample statistics
-- Zero-crossing rate analysis
-- Dominant frequency and spectral centroid analysis
-- Separate signal analysis for stereo channels
-- 8-bit, 16-bit, 24-bit and 32-bit PCM sample decoding
-- File header inspection and signature validation
-- PNG end-chunk analysis
-- BMP and WAV declared-size checks for appended bytes
-- JSON analysis reports
-- Command-line interface
+- Image dimensions, pixel count and RGB/RGBA channel statistics
+- LSB parity distribution and eight-bit bit-plane analysis
+- File header inspection and selected container-end checks
+- WAV properties and uncompressed PCM validation
+- Audio analysis for 8-bit, 16-bit, 24-bit and 32-bit PCM
+- Per-channel amplitude, RMS, peak and zero-crossing measurements
+- Dominant frequency and spectral centroid estimates
+- Additional audio measurements: crest factor, clipping indicators, exact-zero runs, spectral flatness and broad frequency-band energy
+- TXT analysis for zero-width characters, unusual whitespace, repeated spaces, nonstandard controls and mixed-script words
+- PDF inspection for encryption status, pages, metadata, annotations, form fields, attachment names and XMP presence
+- DOCX inspection for paragraphs, tables, hidden text runs, tracked changes, comments, embedded-object names, images, external relationships and core metadata
+- JSON analysis reports and command-line interface
 
 ## Technologies
 
 - Python 3.12
 - Pillow
 - NumPy
-- Python wave module
+- pypdf
+- python-docx
+- Python `wave`, `zipfile` and XML libraries
 - ExifTool (optional external utility)
-- argparse
-- importlib
-- subprocess
 - pytest
 
 ## Project Structure
 
-- `infosec_toolkit/core`: Core application components
+- `infosec_toolkit/core`: Core application components and analyzers
 - `infosec_toolkit/plugins`: Format-specific plugins
 - `tests`: Automated tests
 - `samples`: Sample input files
@@ -68,22 +59,18 @@ ExifTool is optional. If installed, the toolkit uses it for additional metadata 
 
 ## Run Analysis
 
-Analyze an image:
-
 ```bash
 python -m infosec_toolkit.cli samples/sample.png
-```
-
-Analyze a WAV audio file:
-
-```bash
 python -m infosec_toolkit.cli samples/sample.wav
+python -m infosec_toolkit.cli samples/sample.txt
+python -m infosec_toolkit.cli samples/sample.pdf
+python -m infosec_toolkit.cli samples/sample.docx
 ```
 
-Save an audio report as JSON:
+Save a JSON report:
 
 ```bash
-python -m infosec_toolkit.cli samples/sample.wav --report reports/day7_audio_analysis.json
+python -m infosec_toolkit.cli samples/sample.pdf --report reports/sample_pdf_analysis.json
 ```
 
 ## Run Tests
@@ -92,18 +79,15 @@ python -m infosec_toolkit.cli samples/sample.wav --report reports/day7_audio_ana
 python -m pytest -v
 ```
 
-## Project Status
+## Important Limitations
 
-Core architecture, dynamic plugin discovery, PNG/BMP image analysis, bit-plane analysis, initial file-header analysis, optional ExifTool metadata integration, basic WAV audio analysis and PCM signal analysis implemented.
-
-## Notes
-
-- LSB parity and bit-plane statistics are forensic observations. They do not independently prove that an image contains hidden data.
-- Appended-data checks identify file-size or end-marker inconsistencies. Extra bytes do not necessarily indicate hidden information.
-- GPS and MakerNotes metadata are excluded from the external metadata report.
-- ExifTool is optional. The toolkit continues to operate if it is unavailable.
-- Audio signal statistics describe decoded PCM samples. They do not independently prove hidden information or tampering.
-- Frequency estimates depend on the sample rate and number of audio samples.
-- WAV analysis currently supports uncompressed PCM audio.
-- PDF and ZIP format identification is implemented, but their format-specific analysis is not yet implemented.
-- Image and audio embedding and extraction will be implemented in a later phase.
+- These checks produce indicators, not conclusions. A high or unusual measurement is not proof of concealed data, tampering or malicious content.
+- PDF text extraction is not OCR; image-only pages may have no extractable text.
+- Encrypted PDFs are identified, but content analysis is skipped without a password.
+- PDF attachment names are listed, but attachment contents are not extracted.
+- DOCX analysis does not execute embedded objects or follow external links.
+- The DOCX plugin supports `.docx`, not legacy `.doc` files.
+- TXT detection uses a bounded sample to identify plausible text encoding; the document plugin then validates the complete file.
+- WAV analysis currently supports uncompressed PCM files only.
+- PDF and ZIP header-end/appended-data analysis is not implemented yet.
+- Image, audio and document embedding and extraction are not part of this analysis batch.
