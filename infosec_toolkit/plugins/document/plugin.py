@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import zipfile
+import xml.etree.ElementTree as ET
+
 from pathlib import Path
 from typing import Any
-import xml.etree.ElementTree as ET
 
 from docx import Document as WordDocument
 from pypdf import PdfReader
@@ -18,8 +19,16 @@ MAX_DOCX_EXPANDED_SIZE = 100 * 1024 * 1024
 MAX_DOCX_ENTRIES = 10_000
 MAX_PDF_PAGES = 2_000
 MAX_PDF_TEXT_CHARACTERS = 1_500_000
-WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-PACKAGE_REL_NS = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+
+WORD_NS = (
+    "{http://schemas.openxmlformats.org/"
+    "wordprocessingml/2006/main}"
+)
+
+PACKAGE_REL_NS = (
+    "{http://schemas.openxmlformats.org/"
+    "package/2006/relationships}"
+)
 
 
 class DocumentPlugin(BasePlugin):
@@ -36,33 +45,45 @@ class DocumentPlugin(BasePlugin):
     def analyze(self, carrier_path: Path) -> dict[str, Any]:
         if not carrier_path.exists():
             raise FileNotFoundError(f"File not found: {carrier_path}")
+
         if not carrier_path.is_file():
             raise ValueError("The supplied path is not a file.")
+
         file_size = carrier_path.stat().st_size
+
         if file_size > MAX_DOCUMENT_SIZE:
             raise ValueError(
-                f"Document is larger than the {MAX_DOCUMENT_SIZE // (1024 * 1024)} MB limit."
+                f"Document is larger than "
+                f"{MAX_DOCUMENT_SIZE // (1024 * 1024)} MB."
             )
 
-        # Match the project's core design: classify by file contents rather
-        # than trusting a filename extension supplied by the user.
         detected_format = FileDetector().detect(carrier_path)
+
         if detected_format == "txt":
             return self._analyze_txt(carrier_path)
+
         if detected_format == "pdf":
             return self._analyze_pdf(carrier_path)
+
         if detected_format == "docx":
             return self._analyze_docx(carrier_path)
-        raise ValueError("Document Plugin supports TXT, PDF and DOCX files.")
+
+        raise ValueError(
+            "Document Plugin supports TXT, PDF and DOCX files."
+        )
 
     @staticmethod
     def _read_text_file(file_path: Path) -> tuple[str, str]:
         raw_data = file_path.read_bytes()
+
         if raw_data.startswith((b"\xff\xfe", b"\xfe\xff")):
             try:
                 return raw_data.decode("utf-16"), "utf-16"
             except UnicodeDecodeError as error:
-                raise ValueError("The text file has invalid UTF-16 encoding.") from error
+                raise ValueError(
+                    "The text file has invalid UTF-16 encoding."
+                ) from error
+
         try:
             return raw_data.decode("utf-8-sig"), "utf-8"
         except UnicodeDecodeError as error:
@@ -72,6 +93,7 @@ class DocumentPlugin(BasePlugin):
 
     def _analyze_txt(self, file_path: Path) -> dict[str, Any]:
         text, encoding = self._read_text_file(file_path)
+
         return {
             "file_name": file_path.name,
             "format": "txt",
@@ -85,21 +107,28 @@ class DocumentPlugin(BasePlugin):
     @staticmethod
     def _safe_pdf_metadata(reader: PdfReader) -> dict[str, str]:
         metadata_result: dict[str, str] = {}
+
         metadata = reader.metadata
+
         if metadata is None:
             return metadata_result
+
         for key, value in metadata.items():
             if value is not None:
                 metadata_result[str(key)] = str(value)[:2_000]
+
         return metadata_result
 
     def _analyze_pdf(self, file_path: Path) -> dict[str, Any]:
         try:
             reader = PdfReader(str(file_path), strict=False)
         except Exception as error:
-            raise ValueError(f"Could not read PDF document: {error}") from error
+            raise ValueError(
+                f"Could not read PDF document: {error}"
+            ) from error
 
         encrypted = bool(reader.is_encrypted)
+
         result: dict[str, Any] = {
             "file_name": file_path.name,
             "format": "pdf",
@@ -126,17 +155,22 @@ class DocumentPlugin(BasePlugin):
 
         if encrypted:
             result["notes"].append(
-                "The PDF is encrypted. Content analysis was skipped because no password was supplied."
+                "The PDF is encrypted. Content analysis was skipped "
+                "because no password was supplied."
             )
+
             result["document"]["analysis_limited"] = True
             return result
 
         result["document"]["metadata"] = self._safe_pdf_metadata(reader)
+
         page_count = len(reader.pages)
         result["document"]["page_count"] = page_count
+
         if page_count > MAX_PDF_PAGES:
             raise ValueError(
-                f"PDF has more than the supported limit of {MAX_PDF_PAGES} pages."
+                f"PDF has more than the supported limit "
+                f"of {MAX_PDF_PAGES} pages."
             )
 
         total_text_characters = 0
@@ -145,9 +179,11 @@ class DocumentPlugin(BasePlugin):
         text_annotation_count = 0
 
         for page in reader.pages:
+
             if total_text_characters >= MAX_PDF_TEXT_CHARACTERS:
                 result["document"]["analysis_limited"] = True
                 break
+
             try:
                 page_text = page.extract_text() or ""
             except Exception:
@@ -155,19 +191,27 @@ class DocumentPlugin(BasePlugin):
                 result["notes"].append(
                     "At least one page produced an extraction error and was skipped."
                 )
-            remaining = MAX_PDF_TEXT_CHARACTERS - total_text_characters
+
+            remaining = (
+                MAX_PDF_TEXT_CHARACTERS - total_text_characters
+            )
+
             page_text = page_text[:remaining]
             total_text_characters += len(page_text)
+
             if page_text.strip():
                 pages_with_text += 1
 
             try:
                 annotations = page.get("/Annots", []) or []
+
                 for annotation_reference in annotations:
                     annotation = annotation_reference.get_object()
                     annotation_count += 1
+
                     if str(annotation.get("/Subtype", "")) == "/Text":
                         text_annotation_count += 1
+
             except Exception:
                 result["notes"].append(
                     "At least one page annotation list could not be fully inspected."
@@ -175,17 +219,23 @@ class DocumentPlugin(BasePlugin):
 
         try:
             attachments = reader.attachments
-            attachment_names = sorted(str(name) for name in attachments.keys())
+            attachment_names = sorted(
+                str(name) for name in attachments.keys()
+            )
         except Exception:
             attachment_names = []
-            result["notes"].append("PDF attachment names could not be read.")
+            result["notes"].append(
+                "PDF attachment names could not be read."
+            )
 
         try:
             fields = reader.get_fields() or {}
             form_field_count = len(fields)
         except Exception:
             form_field_count = 0
-            result["notes"].append("PDF form fields could not be inspected.")
+            result["notes"].append(
+                "PDF form fields could not be inspected."
+            )
 
         try:
             xmp_metadata_present = reader.xmp_metadata is not None
@@ -211,44 +261,72 @@ class DocumentPlugin(BasePlugin):
                 "open_action_present": open_action_present,
             }
         )
+
         if result["document"]["analysis_limited"]:
             result["notes"].append(
-                f"Text inspection stopped at {MAX_PDF_TEXT_CHARACTERS} characters."
+                f"Text inspection stopped at "
+                f"{MAX_PDF_TEXT_CHARACTERS} characters."
             )
+
         return result
 
     @staticmethod
-    def _validate_docx_package(file_path: Path) -> tuple[zipfile.ZipFile, list[zipfile.ZipInfo]]:
+    def _validate_docx_package(
+        file_path: Path,
+    ) -> tuple[zipfile.ZipFile, list[zipfile.ZipInfo]]:
+
         try:
             archive = zipfile.ZipFile(file_path, "r")
         except (zipfile.BadZipFile, OSError) as error:
-            raise ValueError("The DOCX file is not a readable ZIP package.") from error
+            raise ValueError(
+                "The DOCX file is not a readable ZIP package."
+            ) from error
 
         entries = archive.infolist()
+
         if len(entries) > MAX_DOCX_ENTRIES:
             archive.close()
-            raise ValueError("DOCX package contains too many ZIP entries.")
+            raise ValueError(
+                "DOCX package contains too many ZIP entries."
+            )
 
         expanded_total = sum(item.file_size for item in entries)
+
         if expanded_total > MAX_DOCX_EXPANDED_SIZE:
             archive.close()
-            raise ValueError("DOCX expanded content exceeds the safety limit.")
+            raise ValueError(
+                "DOCX expanded content exceeds the safety limit."
+            )
 
         for item in entries:
+
             if item.file_size > 1_000_000 and item.compress_size > 0:
                 ratio = item.file_size / item.compress_size
+
                 if ratio > 250:
                     archive.close()
-                    raise ValueError("DOCX contains an unusually compressed entry.")
+                    raise ValueError(
+                        "DOCX contains an unusually compressed entry."
+                    )
 
-        names = set(archive.namelist())
-        required = {"[Content_Types].xml", "word/document.xml"}
+        names = {item.filename for item in entries}
+
+        required = {
+            "[Content_Types].xml",
+            "word/document.xml",
+        }
+
         if not required.issubset(names):
             archive.close()
-            raise ValueError("The ZIP file does not have the required DOCX structure.")
+            raise ValueError(
+                "The ZIP file does not have the required DOCX structure."
+            )
 
         try:
-            content_types_root = ET.fromstring(archive.read("[Content_Types].xml"))
+            content_types_root = ET.fromstring(
+                archive.read("[Content_Types].xml")
+            )
+
             main_document_type_found = any(
                 element.attrib.get("PartName") == "/word/document.xml"
                 and element.attrib.get("ContentType", "").endswith(
@@ -256,111 +334,210 @@ class DocumentPlugin(BasePlugin):
                 )
                 for element in content_types_root
             )
+
         except (ET.ParseError, KeyError) as error:
             archive.close()
-            raise ValueError("DOCX content-type metadata is invalid.") from error
+            raise ValueError(
+                "DOCX content-type metadata is invalid."
+            ) from error
 
         if not main_document_type_found:
             archive.close()
-            raise ValueError("The file is not a valid DOCX document package.")
+            raise ValueError(
+                "The file is not a valid DOCX document package."
+            )
+
         return archive, entries
 
     @staticmethod
-    def _xml_text_length(element: ET.Element) -> int:
-        return sum(len(node.text or "") for node in element.iter(WORD_NS + "t"))
+    def _xml_text_length(
+        element: ET.Element,
+        text_element_name: str = "t",
+    ) -> int:
+        """Count text nodes using the requested Word XML element name."""
+
+        return sum(
+            len(node.text or "")
+            for node in element.iter(WORD_NS + text_element_name)
+        )
 
     @staticmethod
     def _is_xml_true(element: ET.Element | None) -> bool:
         if element is None:
             return False
+
         value = element.attrib.get(WORD_NS + "val", "1").lower()
+
         return value not in {"0", "false", "off", "no"}
 
     def _analyze_docx(self, file_path: Path) -> dict[str, Any]:
         archive, entries = self._validate_docx_package(file_path)
+
         try:
-            document_xml = ET.fromstring(archive.read("word/document.xml"))
-            all_paragraphs = document_xml.findall(".//" + WORD_NS + "p")
+            document_xml = ET.fromstring(
+                archive.read("word/document.xml")
+            )
+
+            all_paragraphs = document_xml.findall(
+                ".//" + WORD_NS + "p"
+            )
+
             document_body = document_xml.find(WORD_NS + "body")
+
             top_level_paragraphs = (
                 document_body.findall(WORD_NS + "p")
-                if document_body is not None else all_paragraphs
+                if document_body is not None
+                else all_paragraphs
             )
+
             paragraph_texts: list[str] = []
+
             for paragraph in all_paragraphs:
                 paragraph_texts.append(
-                    "".join(node.text or "" for node in paragraph.iter(WORD_NS + "t"))
+                    "".join(
+                        node.text or ""
+                        for node in paragraph.iter(WORD_NS + "t")
+                    )
                 )
+
             combined_text = "\n".join(paragraph_texts)
 
             hidden_run_count = 0
             hidden_character_count = 0
+
             for run in document_xml.findall(".//" + WORD_NS + "r"):
+
                 properties = run.find(WORD_NS + "rPr")
+
                 if properties is None:
                     continue
-                hidden = self._is_xml_true(properties.find(WORD_NS + "vanish"))
+
+                hidden = self._is_xml_true(
+                    properties.find(WORD_NS + "vanish")
+                )
+
                 hidden_special = self._is_xml_true(
                     properties.find(WORD_NS + "specVanish")
                 )
+
                 if hidden or hidden_special:
                     hidden_run_count += 1
                     hidden_character_count += self._xml_text_length(run)
 
             inserted_text_count = 0
             deleted_text_count = 0
-            for insertion in document_xml.findall(".//" + WORD_NS + "ins"):
-                inserted_text_count += self._xml_text_length(insertion)
-            for deletion in document_xml.findall(".//" + WORD_NS + "del"):
-                deleted_text_count += self._xml_text_length(deletion)
 
-            table_count = len(document_xml.findall(".//" + WORD_NS + "tbl"))
+            for insertion in document_xml.findall(
+                ".//" + WORD_NS + "ins"
+            ):
+                inserted_text_count += self._xml_text_length(
+                    insertion,
+                    "t",
+                )
+
+            for deletion in document_xml.findall(
+                ".//" + WORD_NS + "del"
+            ):
+                # Word stores deleted text in w:delText, not w:t.
+                deleted_text_count += self._xml_text_length(
+                    deletion,
+                    "delText",
+                )
+
+            table_count = len(
+                document_xml.findall(".//" + WORD_NS + "tbl")
+            )
+
             comments_count = 0
+
             if "word/comments.xml" in archive.namelist():
-                comments_root = ET.fromstring(archive.read("word/comments.xml"))
-                comments_count = len(comments_root.findall(WORD_NS + "comment"))
+                comments_root = ET.fromstring(
+                    archive.read("word/comments.xml")
+                )
+
+                comments_count = len(
+                    comments_root.findall(WORD_NS + "comment")
+                )
 
             entry_names = [item.filename for item in entries]
+
             embedded_objects = sorted(
-                name for name in entry_names if name.startswith("word/embeddings/")
+                name
+                for name in entry_names
+                if name.startswith("word/embeddings/")
             )
+
             image_count = sum(
-                1 for name in entry_names if name.startswith("word/media/")
+                1
+                for name in entry_names
+                if name.startswith("word/media/")
             )
+
             external_relationship_count = 0
+
             for name in entry_names:
-                if name.endswith(".rels"):
-                    try:
-                        relationships_root = ET.fromstring(archive.read(name))
-                    except ET.ParseError:
-                        continue
-                    external_relationship_count += sum(
-                        1
-                        for relation in relationships_root.findall(
-                            PACKAGE_REL_NS + "Relationship"
-                        )
-                        if relation.attrib.get("TargetMode", "").lower() == "external"
+
+                if not name.endswith(".rels"):
+                    continue
+
+                try:
+                    relationships_root = ET.fromstring(
+                        archive.read(name)
                     )
-        except (ET.ParseError, KeyError, RuntimeError) as error:
-            raise ValueError(f"Could not inspect DOCX XML structures: {error}") from error
+                except ET.ParseError:
+                    continue
+
+                external_relationship_count += sum(
+                    1
+                    for relation in relationships_root.findall(
+                        PACKAGE_REL_NS + "Relationship"
+                    )
+                    if relation.attrib.get(
+                        "TargetMode", ""
+                    ).lower() == "external"
+                )
+
+        except (
+            ET.ParseError,
+            KeyError,
+            RuntimeError,
+        ) as error:
+
+            raise ValueError(
+                f"Could not inspect DOCX XML structures: {error}"
+            ) from error
+
         finally:
             archive.close()
 
         try:
             word_document = WordDocument(str(file_path))
             properties = word_document.core_properties
+
             metadata = {
                 "title": properties.title or "",
                 "subject": properties.subject or "",
                 "author": properties.author or "",
                 "keywords": properties.keywords or "",
-                "created": properties.created.isoformat() if properties.created else None,
-                "modified": properties.modified.isoformat() if properties.modified else None,
-                "last_modified_by": properties.last_modified_by or "",
+                "created": (
+                    properties.created.isoformat()
+                    if properties.created else None
+                ),
+                "modified": (
+                    properties.modified.isoformat()
+                    if properties.modified else None
+                ),
+                "last_modified_by": (
+                    properties.last_modified_by or ""
+                ),
             }
+
             python_docx_table_count = len(word_document.tables)
+
         except Exception as error:
-            raise ValueError(f"Could not read DOCX document properties: {error}") from error
+            raise ValueError(
+                f"Could not read DOCX document properties: {error}"
+            ) from error
 
         return {
             "file_name": file_path.name,
@@ -368,7 +545,10 @@ class DocumentPlugin(BasePlugin):
             "file_size_bytes": file_path.stat().st_size,
             "document": {
                 "paragraph_count": len(top_level_paragraphs),
-                "table_count": max(table_count, python_docx_table_count),
+                "table_count": max(
+                    table_count,
+                    python_docx_table_count,
+                ),
                 "text_analysis": analyze_text_content(combined_text),
                 "hidden_run_count": hidden_run_count,
                 "hidden_text_character_count": hidden_character_count,

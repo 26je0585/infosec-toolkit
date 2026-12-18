@@ -1,0 +1,224 @@
+from __future__ import annotations
+
+import struct
+import zlib
+from typing import Any
+
+
+class PayloadCodec:
+    """Create and validate a small binary payload package.
+
+    The package stores:
+    - a fixed identifier;
+    - a format version;
+    - the original filename;
+    - the payload length;
+    - the payload bytes;
+    - a CRC32 checksum.
+
+    CRC32 helps detect accidental corruption. It is not encryption
+    and does not provide cryptographic authentication.
+    """
+
+    MAGIC = b"IFSPAYLD"
+    VERSION = 1
+
+    # 8-byte magic, 1-byte version, 2-byte filename size,
+    # 8-byte payload size and 4-byte CRC32 checksum.
+    HEADER = struct.Struct(">8sBHQI")
+
+    MAX_FILENAME_BYTES = 255
+    MAX_PAYLOAD_SIZE = 100 * 1024 * 1024
+
+    @classmethod
+    def _validate_filename(cls, filename: str) -> bytes:
+        if not isinstance(filename, str):
+            raise TypeError("Filename must be a string.")
+
+        if filename in {"", ".", ".."}:
+            raise ValueError("Filename cannot be empty or a path marker.")
+
+        forbidden_characters = (
+            "/", "\\", "\x00", ":", "*", "?", '"', "<", ">", "|"
+        )
+
+        if any(character in filename for character in forbidden_characters):
+            raise ValueError(
+                "Filename must be a simple name, not a path or unsafe name."
+            )
+
+        try:
+            encoded_name = filename.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise ValueError("Filename is not valid UTF-8.") from error
+
+        if not encoded_name:
+            raise ValueError("Filename cannot be empty.")
+
+        if len(encoded_name) > cls.MAX_FILENAME_BYTES:
+            raise ValueError(
+                f"Filename exceeds {cls.MAX_FILENAME_BYTES} UTF-8 bytes."
+            )
+
+        return encoded_name
+
+    @classmethod
+    def _validate_payload_size(cls, payload_size: int) -> None:
+        if isinstance(payload_size, bool) or not isinstance(payload_size, int):
+            raise TypeError("Payload size must be an integer.")
+
+        if payload_size < 0:
+            raise ValueError("Payload size cannot be negative.")
+
+        if payload_size > cls.MAX_PAYLOAD_SIZE:
+            raise ValueError(
+                f"Payload exceeds the {cls.MAX_PAYLOAD_SIZE} byte limit."
+            )
+
+    @classmethod
+    def required_size(
+        cls,
+        filename: str,
+        payload_size: int,
+    ) -> int:
+        """Calculate the complete package size before creating it."""
+
+        encoded_name = cls._validate_filename(filename)
+        cls._validate_payload_size(payload_size)
+
+        return cls.HEADER.size + len(encoded_name) + payload_size
+
+    @classmethod
+    def check_capacity(
+        cls,
+        filename: str,
+        payload_size: int,
+        available_capacity: int,
+    ) -> dict[str, Any]:
+        """Check whether a package fits within a given byte capacity."""
+
+        if (
+            isinstance(available_capacity, bool)
+            or not isinstance(available_capacity, int)
+        ):
+            raise TypeError("Available capacity must be an integer.")
+
+        if available_capacity < 0:
+            raise ValueError("Available capacity cannot be negative.")
+
+        required = cls.required_size(filename, payload_size)
+
+        return {
+            "fits": required <= available_capacity,
+            "required_bytes": required,
+            "available_capacity_bytes": available_capacity,
+            "remaining_bytes": max(0, available_capacity - required),
+        }
+
+    @classmethod
+    def encode(
+        cls,
+        filename: str,
+        payload: bytes,
+    ) -> bytes:
+        """Create a binary package from a filename and payload bytes."""
+
+        encoded_name = cls._validate_filename(filename)
+
+        if not isinstance(payload, (bytes, bytearray, memoryview)):
+            raise TypeError("Payload must be bytes-like data.")
+
+        payload_bytes = bytes(payload)
+        payload_size = len(payload_bytes)
+
+        cls._validate_payload_size(payload_size)
+
+        checksum = zlib.crc32(payload_bytes) & 0xFFFFFFFF
+
+        header = cls.HEADER.pack(
+            cls.MAGIC,
+            cls.VERSION,
+            len(encoded_name),
+            payload_size,
+            checksum,
+        )
+
+        return header + encoded_name + payload_bytes
+
+    @classmethod
+    def decode(cls, package: bytes) -> dict[str, Any]:
+        """Validate a package and return its filename and original bytes."""
+
+        if not isinstance(package, (bytes, bytearray, memoryview)):
+            raise TypeError("Package must be bytes-like data.")
+
+        package_bytes = bytes(package)
+
+        if len(package_bytes) < cls.HEADER.size:
+            raise ValueError("Package is shorter than its fixed header.")
+
+        (
+            magic,
+            version,
+            filename_size,
+            payload_size,
+            stored_checksum,
+        ) = cls.HEADER.unpack_from(package_bytes)
+
+        if magic != cls.MAGIC:
+            raise ValueError("Package identifier is invalid.")
+
+        if version != cls.VERSION:
+            raise ValueError(
+                f"Unsupported package version: {version}."
+            )
+
+        if filename_size == 0 or filename_size > cls.MAX_FILENAME_BYTES:
+            raise ValueError("Package contains an invalid filename length.")
+
+        cls._validate_payload_size(payload_size)
+
+        expected_size = (
+            cls.HEADER.size + filename_size + payload_size
+        )
+
+        if len(package_bytes) < expected_size:
+            raise ValueError("Package is incomplete or truncated.")
+
+        if len(package_bytes) > expected_size:
+            raise ValueError("Package contains unexpected trailing bytes.")
+
+        filename_start = cls.HEADER.size
+        filename_end = filename_start + filename_size
+
+        filename_bytes = package_bytes[filename_start:filename_end]
+
+        try:
+            filename = filename_bytes.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise ValueError(
+                "Package filename is not valid UTF-8."
+            ) from error
+
+        # Apply the same filename rules during decoding.
+        cls._validate_filename(filename)
+
+        payload = package_bytes[filename_end:]
+
+        if len(payload) != payload_size:
+            raise ValueError("Payload length does not match the header.")
+
+        actual_checksum = zlib.crc32(payload) & 0xFFFFFFFF
+
+        if actual_checksum != stored_checksum:
+            raise ValueError(
+                "Payload checksum mismatch. The payload may be corrupted."
+            )
+
+        return {
+            "filename": filename,
+            "payload": payload,
+            "payload_size_bytes": payload_size,
+            "crc32": f"{actual_checksum:08x}",
+            "integrity_valid": True,
+        }
