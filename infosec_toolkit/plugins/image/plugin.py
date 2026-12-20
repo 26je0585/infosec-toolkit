@@ -1,9 +1,9 @@
-
 from pathlib import Path
 from typing import Any
 
 from PIL import ExifTags, Image, ImageStat, UnidentifiedImageError
 
+from ...core.image_capacity import ImageCapacityAnalyzer
 from ...core.plugin_interface import BasePlugin
 
 
@@ -40,13 +40,16 @@ class ImagePlugin(BasePlugin):
             return str(value)
 
     @staticmethod
-    def _analyze_bit_planes(histogram: list[int]) -> dict[str, Any]:
-        """Count zero and one bits at each of the 8 bit positions."""
+    def _analyze_bit_planes(
+        histogram: list[int],
+    ) -> dict[str, Any]:
+        """Count zero and one bits at each of the eight positions."""
 
         total_pixels = sum(histogram)
         bit_plane_results = {}
 
         for bit_position in range(8):
+
             one_count = sum(
                 count
                 for pixel_value, count in enumerate(histogram)
@@ -63,16 +66,32 @@ class ImagePlugin(BasePlugin):
         return bit_plane_results
 
     def analyze(self, carrier_path: Path) -> dict[str, Any]:
-        """Inspect image properties, metadata and channel statistics."""
+        """Inspect image properties, metadata, channels and capacity."""
 
         if not carrier_path.exists():
-            raise FileNotFoundError(f"File not found: {carrier_path}")
+            raise FileNotFoundError(
+                f"File not found: {carrier_path}"
+            )
 
         if not carrier_path.is_file():
-            raise ValueError("The supplied path is not a file.")
+            raise ValueError(
+                "The supplied path is not a file."
+            )
 
         try:
             with Image.open(carrier_path) as image:
+
+                width, height = image.size
+
+                # Avoid loading an unusually large image.
+                if (
+                    width * height
+                    > ImageCapacityAnalyzer.MAX_IMAGE_PIXELS
+                ):
+                    raise ValueError(
+                        "Image exceeds the configured pixel analysis limit."
+                    )
+
                 image.load()
 
                 image_format = (image.format or "").lower()
@@ -82,7 +101,6 @@ class ImagePlugin(BasePlugin):
                         "The file is not a supported PNG or BMP image."
                     )
 
-                width, height = image.size
                 original_mode = image.mode
 
                 has_transparency = (
@@ -93,8 +111,10 @@ class ImagePlugin(BasePlugin):
                 exif_metadata = {}
 
                 for tag_id, value in image.getexif().items():
+
                     tag_name = ExifTags.TAGS.get(
-                        tag_id, str(tag_id)
+                        tag_id,
+                        str(tag_id),
                     )
 
                     if tag_name in {"GPSInfo", "MakerNote"}:
@@ -116,6 +136,7 @@ class ImagePlugin(BasePlugin):
                 channel_results = {}
 
                 for channel_name in analysis_image.getbands():
+
                     channel = analysis_image.getchannel(channel_name)
 
                     statistics = ImageStat.Stat(channel)
@@ -125,14 +146,17 @@ class ImagePlugin(BasePlugin):
                     even_count = sum(histogram[0::2])
                     odd_count = sum(histogram[1::2])
 
-                    bit_planes = self._analyze_bit_planes(histogram)
+                    bit_planes = self._analyze_bit_planes(
+                        histogram
+                    )
 
                     channel_results[channel_name] = {
                         "minimum": minimum,
                         "maximum": maximum,
                         "mean": round(statistics.mean[0], 3),
                         "standard_deviation": round(
-                            statistics.stddev[0], 3
+                            statistics.stddev[0],
+                            3,
                         ),
                         "lsb_parity": {
                             "even_values": even_count,
@@ -140,6 +164,14 @@ class ImagePlugin(BasePlugin):
                         },
                         "bit_planes": bit_planes,
                     }
+
+                # Calculate theoretical capacity for one LSB
+                # in each RGB channel. The alpha channel is excluded.
+                payload_capacity = ImageCapacityAnalyzer.calculate(
+                    width=width,
+                    height=height,
+                    carrier_format=image_format,
+                )
 
                 return {
                     "file_name": carrier_path.name,
@@ -156,11 +188,17 @@ class ImagePlugin(BasePlugin):
                         "exif": exif_metadata,
                     },
                     "channels": channel_results,
+                    "payload_capacity": payload_capacity,
                 }
 
         except UnidentifiedImageError as error:
             raise ValueError(
                 "The file is not a valid readable image."
+            ) from error
+
+        except (OSError, Image.DecompressionBombError) as error:
+            raise ValueError(
+                f"Could not safely read image: {error}"
             ) from error
 
     def embed(
@@ -171,7 +209,7 @@ class ImagePlugin(BasePlugin):
         password: str | None = None,
     ) -> Path:
         raise NotImplementedError(
-            "Image embedding will be implemented in a later phase."
+            "Image embedding is a separate future implementation phase."
         )
 
     def extract(
@@ -181,5 +219,5 @@ class ImagePlugin(BasePlugin):
         password: str | None = None,
     ) -> Path:
         raise NotImplementedError(
-            "Image extraction will be implemented in a later phase."
+            "Image extraction is a separate future implementation phase."
         )
