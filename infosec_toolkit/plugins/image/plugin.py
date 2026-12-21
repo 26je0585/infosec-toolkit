@@ -4,6 +4,7 @@ from typing import Any
 from PIL import ExifTags, Image, ImageStat, UnidentifiedImageError
 
 from ...core.image_capacity import ImageCapacityAnalyzer
+from ...core.image_payload import ImagePayloadProcessor
 from ...core.plugin_interface import BasePlugin
 
 
@@ -83,7 +84,6 @@ class ImagePlugin(BasePlugin):
 
                 width, height = image.size
 
-                # Avoid loading an unusually large image.
                 if (
                     width * height
                     > ImageCapacityAnalyzer.MAX_IMAGE_PIXELS
@@ -165,8 +165,6 @@ class ImagePlugin(BasePlugin):
                         "bit_planes": bit_planes,
                     }
 
-                # Calculate theoretical capacity for one LSB
-                # in each RGB channel. The alpha channel is excluded.
                 payload_capacity = ImageCapacityAnalyzer.calculate(
                     width=width,
                     height=height,
@@ -208,8 +206,17 @@ class ImagePlugin(BasePlugin):
         output_path: Path,
         password: str | None = None,
     ) -> Path:
-        raise NotImplementedError(
-            "Image embedding is a separate future implementation phase."
+        """Embed a payload into a new PNG or BMP image."""
+
+        if password is not None:
+            raise ValueError(
+                "Password protection is not implemented yet."
+            )
+
+        return ImagePayloadProcessor.embed(
+            carrier_path,
+            payload_path,
+            output_path,
         )
 
     def extract(
@@ -218,6 +225,14 @@ class ImagePlugin(BasePlugin):
         output_dir: Path,
         password: str | None = None,
     ) -> Path:
-        raise NotImplementedError(
-            "Image extraction is a separate future implementation phase."
+        """Recover a payload from a PNG or BMP image."""
+
+        if password is not None:
+            raise ValueError(
+                "Password protection is not implemented yet."
+            )
+
+        return ImagePayloadProcessor.extract(
+            carrier_path,
+            output_dir,
         )

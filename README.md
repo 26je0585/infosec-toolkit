@@ -1,10 +1,10 @@
 # Multi-Format Steganography and Digital Forensics Toolkit
 
-A Python-based toolkit for identifying and analyzing digital media
-through a modular plugin architecture.
+A Python-based toolkit for identifying, analyzing and processing digital
+media through a modular plugin architecture.
 
-The current implementation focuses on read-only inspection,
-forensic indicators and payload-integrity foundations.
+The project includes read-only forensic analysis and an initial
+image payload processing implementation.
 
 ## Current Features
 
@@ -15,7 +15,7 @@ forensic indicators and payload-integrity foundations.
 - Dynamic plugin discovery
 - Automatic file format identification
 - JSON analysis reports
-- Command-line interface
+- Command-line analysis interface
 
 ### Image Analysis
 
@@ -25,6 +25,23 @@ forensic indicators and payload-integrity foundations.
 - Image metadata inspection using Pillow
 - LSB parity distribution
 - Eight-bit bit-plane analysis
+- Theoretical RGB LSB capacity estimation
+
+### Image Payload Processing
+
+- Versioned payload package support
+- PNG and BMP payload embedding
+- PNG and BMP payload extraction
+- Original filename preservation
+- Payload length validation
+- CRC32 integrity verification
+- Insufficient-capacity rejection
+- Existing-file overwrite protection
+- Original carrier file preservation
+
+The current image payload prototype uses sequential RGB
+least-significant-bit placement. It is not encrypted and is not
+designed to resist detection.
 
 ### Metadata and Header Analysis
 
@@ -90,8 +107,8 @@ forensic indicators and payload-integrity foundations.
 
 ## Project Structure
 
-- `infosec_toolkit/core`: Core modules and analyzers
-- `infosec_toolkit/plugins`: Format-specific analysis plugins
+- `infosec_toolkit/core`: Core modules and processing components
+- `infosec_toolkit/plugins`: Format-specific plugins
 - `tests`: Automated tests
 - `samples`: Sample input files
 - `outputs`: Generated files
