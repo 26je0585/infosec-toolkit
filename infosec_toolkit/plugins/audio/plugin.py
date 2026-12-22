@@ -6,6 +6,7 @@ import numpy as np
 
 from ...core.audio_forensics import AudioForensicsAnalyzer
 from ...core.plugin_interface import BasePlugin
+from ...core.audio_payload import AudioPayloadProcessor
 
 
 class AudioPlugin(BasePlugin):
@@ -224,8 +225,10 @@ class AudioPlugin(BasePlugin):
         output_path: Path,
         password: str | None = None,
     ) -> Path:
-        raise NotImplementedError(
-            "Audio embedding is outside the current analysis-only phase."
+        if password is not None:
+            raise ValueError("Password protection is not implemented yet.")
+        return AudioPayloadProcessor.embed(
+            carrier_path, payload_path, output_path
         )
 
     def extract(
@@ -234,6 +237,6 @@ class AudioPlugin(BasePlugin):
         output_dir: Path,
         password: str | None = None,
     ) -> Path:
-        raise NotImplementedError(
-            "Audio extraction is outside the current analysis-only phase."
-        )
+        if password is not None:
+            raise ValueError("Password protection is not implemented yet.")
+        return AudioPayloadProcessor.extract(carrier_path, output_dir)

@@ -573,8 +573,20 @@ class DocumentPlugin(BasePlugin):
         output_path: Path,
         password: str | None = None,
     ) -> Path:
-        raise NotImplementedError(
-            "Document embedding is outside the current analysis-only phase."
+        if password is not None:
+            raise ValueError("Password protection is not implemented yet.")
+
+        if Path(carrier_path).suffix.lower() == ".txt":
+            from ...core.text_payload import TextPayloadProcessor
+
+            return TextPayloadProcessor.embed(
+                carrier_path, payload_path, output_path
+            )
+
+        from ...core.document_payload import DocumentPayloadProcessor
+
+        return DocumentPayloadProcessor.embed(
+            carrier_path, payload_path, output_path
         )
 
     def extract(
@@ -583,6 +595,18 @@ class DocumentPlugin(BasePlugin):
         output_dir: Path,
         password: str | None = None,
     ) -> Path:
-        raise NotImplementedError(
-            "Document extraction is outside the current analysis-only phase."
+        if password is not None:
+            raise ValueError("Password protection is not implemented yet.")
+
+        if Path(carrier_path).suffix.lower() == ".txt":
+            from ...core.text_payload import TextPayloadProcessor
+
+            return TextPayloadProcessor.extract(
+                carrier_path, output_dir
+            )
+
+        from ...core.document_payload import DocumentPayloadProcessor
+
+        return DocumentPayloadProcessor.extract(
+            carrier_path, output_dir
         )
