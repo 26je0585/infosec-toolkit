@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 import struct
@@ -6,25 +7,11 @@ from typing import Any
 
 
 class PayloadCodec:
-    """Create and validate a small binary payload package.
-
-    The package stores:
-    - a fixed identifier;
-    - a format version;
-    - the original filename;
-    - the payload length;
-    - the payload bytes;
-    - a CRC32 checksum.
-
-    CRC32 helps detect accidental corruption. It is not encryption
-    and does not provide cryptographic authentication.
-    """
+    """Create and validate the legacy, unencrypted payload package."""
 
     MAGIC = b"IFSPAYLD"
     VERSION = 1
 
-    # 8-byte magic, 1-byte version, 2-byte filename size,
-    # 8-byte payload size and 4-byte CRC32 checksum.
     HEADER = struct.Struct(">8sBHQI")
 
     MAX_FILENAME_BYTES = 255
@@ -81,8 +68,6 @@ class PayloadCodec:
         filename: str,
         payload_size: int,
     ) -> int:
-        """Calculate the complete package size before creating it."""
-
         encoded_name = cls._validate_filename(filename)
         cls._validate_payload_size(payload_size)
 
@@ -95,8 +80,6 @@ class PayloadCodec:
         payload_size: int,
         available_capacity: int,
     ) -> dict[str, Any]:
-        """Check whether a package fits within a given byte capacity."""
-
         if (
             isinstance(available_capacity, bool)
             or not isinstance(available_capacity, int)
@@ -116,13 +99,49 @@ class PayloadCodec:
         }
 
     @classmethod
+    def inspect_header(cls, header: bytes) -> dict[str, int]:
+        """Inspect a legacy package header without reading its entire body."""
+
+        if len(header) != cls.HEADER.size:
+            raise ValueError("Payload package header is incomplete.")
+
+        (
+            magic,
+            version,
+            filename_size,
+            payload_size,
+            _checksum,
+        ) = cls.HEADER.unpack(header)
+
+        if magic != cls.MAGIC:
+            raise ValueError("Package identifier is invalid.")
+
+        if version != cls.VERSION:
+            raise ValueError(
+                f"Unsupported package version: {version}."
+            )
+
+        if filename_size == 0 or filename_size > cls.MAX_FILENAME_BYTES:
+            raise ValueError("Package contains an invalid filename length.")
+
+        cls._validate_payload_size(payload_size)
+
+        package_size = (
+            cls.HEADER.size + filename_size + payload_size
+        )
+
+        return {
+            "filename_size": filename_size,
+            "payload_size": payload_size,
+            "package_size": package_size,
+        }
+
+    @classmethod
     def encode(
         cls,
         filename: str,
         payload: bytes,
     ) -> bytes:
-        """Create a binary package from a filename and payload bytes."""
-
         encoded_name = cls._validate_filename(filename)
 
         if not isinstance(payload, (bytes, bytearray, memoryview)):
@@ -147,8 +166,6 @@ class PayloadCodec:
 
     @classmethod
     def decode(cls, package: bytes) -> dict[str, Any]:
-        """Validate a package and return its filename and original bytes."""
-
         if not isinstance(package, (bytes, bytearray, memoryview)):
             raise TypeError("Package must be bytes-like data.")
 
@@ -157,30 +174,11 @@ class PayloadCodec:
         if len(package_bytes) < cls.HEADER.size:
             raise ValueError("Package is shorter than its fixed header.")
 
-        (
-            magic,
-            version,
-            filename_size,
-            payload_size,
-            stored_checksum,
-        ) = cls.HEADER.unpack_from(package_bytes)
-
-        if magic != cls.MAGIC:
-            raise ValueError("Package identifier is invalid.")
-
-        if version != cls.VERSION:
-            raise ValueError(
-                f"Unsupported package version: {version}."
-            )
-
-        if filename_size == 0 or filename_size > cls.MAX_FILENAME_BYTES:
-            raise ValueError("Package contains an invalid filename length.")
-
-        cls._validate_payload_size(payload_size)
-
-        expected_size = (
-            cls.HEADER.size + filename_size + payload_size
+        header_info = cls.inspect_header(
+            package_bytes[:cls.HEADER.size]
         )
+
+        expected_size = header_info["package_size"]
 
         if len(package_bytes) < expected_size:
             raise ValueError("Package is incomplete or truncated.")
@@ -189,7 +187,7 @@ class PayloadCodec:
             raise ValueError("Package contains unexpected trailing bytes.")
 
         filename_start = cls.HEADER.size
-        filename_end = filename_start + filename_size
+        filename_end = filename_start + header_info["filename_size"]
 
         filename_bytes = package_bytes[filename_start:filename_end]
 
@@ -200,13 +198,20 @@ class PayloadCodec:
                 "Package filename is not valid UTF-8."
             ) from error
 
-        # Apply the same filename rules during decoding.
         cls._validate_filename(filename)
 
         payload = package_bytes[filename_end:]
 
-        if len(payload) != payload_size:
+        if len(payload) != header_info["payload_size"]:
             raise ValueError("Payload length does not match the header.")
+
+        (
+            _magic,
+            _version,
+            _filename_size,
+            _payload_size,
+            stored_checksum,
+        ) = cls.HEADER.unpack_from(package_bytes)
 
         actual_checksum = zlib.crc32(payload) & 0xFFFFFFFF
 
@@ -218,7 +223,7 @@ class PayloadCodec:
         return {
             "filename": filename,
             "payload": payload,
-            "payload_size_bytes": payload_size,
+            "payload_size_bytes": len(payload),
             "crc32": f"{actual_checksum:08x}",
             "integrity_valid": True,
         }

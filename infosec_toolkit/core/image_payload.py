@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -7,14 +8,11 @@ from PIL import Image, UnidentifiedImageError
 
 from .image_capacity import ImageCapacityAnalyzer
 from .payload_codec import PayloadCodec
+from .payload_crypto import PayloadCrypto, PasswordRequiredError
 
 
 class ImagePayloadProcessor:
-    """Embed and recover a versioned payload package in PNG/BMP images.
-
-    This first implementation uses a deterministic, sequential RGB LSB layout.
-    It is a controlled prototype, not encryption or anti-detection technology.
-    """
+    """Embed and recover payloads in PNG/BMP RGB least-significant bits."""
 
     SUPPORTED_FORMATS = {"png", "bmp"}
     MAX_IMAGE_PIXELS = ImageCapacityAnalyzer.MAX_IMAGE_PIXELS
@@ -83,8 +81,6 @@ class ImagePayloadProcessor:
                 f"Could not safely read image: {error}"
             ) from error
 
-        # Only the RGB channels are used.
-        # Alpha values are not used for storing payload bits.
         rgb_values = pixels[:, :, :3].reshape(-1).copy()
 
         return image_format, pixels, rgb_values
@@ -102,19 +98,64 @@ class ImagePayloadProcessor:
     def _read_lsb_bytes(
         rgb_values: np.ndarray,
         byte_count: int,
+        start_bit: int = 0,
     ) -> bytes:
 
         required_bits = byte_count * 8
+        end_bit = start_bit + required_bits
 
-        if required_bits > rgb_values.size:
+        if start_bit < 0 or end_bit > rgb_values.size:
             raise ValueError(
                 "Carrier image is too small to contain the requested data."
             )
 
         bits = np.bitwise_and(
-            rgb_values[:required_bits],
+            rgb_values[start_bit:end_bit],
             1,
         ).astype(np.uint8)
+
+        return np.packbits(
+            bits,
+            bitorder="big",
+        ).tobytes()
+
+    @staticmethod
+    def _read_permuted_bytes(
+        rgb_values: np.ndarray,
+        byte_count: int,
+        start_bit: int,
+        key: bytes,
+    ) -> bytes:
+        """Read encrypted bytes from password-derived pseudorandom positions."""
+
+        available_channels = rgb_values.size - start_bit
+        block_count = available_channels // 8
+
+        if byte_count > block_count:
+            raise ValueError(
+                "Carrier image is too small for the encrypted payload."
+            )
+
+        bits = np.empty(
+            byte_count * 8,
+            dtype=np.uint8,
+        )
+
+        for byte_index in range(byte_count):
+            block_index = PayloadCrypto.permuted_index(
+                byte_index,
+                block_count,
+                key,
+            )
+
+            position = start_bit + block_index * 8
+
+            bits[
+                byte_index * 8:(byte_index + 1) * 8
+            ] = np.bitwise_and(
+                rgb_values[position:position + 8],
+                1,
+            )
 
         return np.packbits(
             bits,
@@ -127,21 +168,17 @@ class ImagePayloadProcessor:
         carrier_path: Path,
         payload_path: Path,
         output_path: Path,
+        placement_password: str | None = None,
     ) -> Path:
-        """Create a new image containing a versioned payload package."""
+        """Embed a package in an image, optionally using keyed placement."""
 
         carrier_path = Path(carrier_path)
         payload_path = Path(payload_path)
         output_path = Path(output_path)
 
-        if not payload_path.exists():
+        if not payload_path.exists() or not payload_path.is_file():
             raise FileNotFoundError(
                 f"Payload file not found: {payload_path}"
-            )
-
-        if not payload_path.is_file():
-            raise ValueError(
-                "The supplied payload path is not a file."
             )
 
         image_format, pixels, rgb_values = cls._load_pixels(
@@ -172,7 +209,6 @@ class ImagePayloadProcessor:
 
         payload_size = payload_path.stat().st_size
 
-        # Check the configured payload limit before reading the file.
         package_size = PayloadCodec.required_size(
             payload_path.name,
             payload_size,
@@ -194,20 +230,91 @@ class ImagePayloadProcessor:
             payload_bytes,
         )
 
-        bits = cls._bytes_to_bits(package)
+        if placement_password is None:
+            # Legacy unencrypted format: sequential RGB LSB embedding.
+            bits = cls._bytes_to_bits(package)
 
-        if bits.size > rgb_values.size:
-            raise ValueError(
-                "Insufficient image capacity for the payload package."
+            if bits.size > rgb_values.size:
+                raise ValueError(
+                    "Insufficient image capacity for the payload package."
+                )
+
+            rgb_values[:bits.size] = (
+                (rgb_values[:bits.size] & 0xFE) | bits
             )
 
-        # Replace only the least-significant bit of the required RGB values.
-        rgb_values[:bits.size] = (
-            (rgb_values[:bits.size] & 0xFE) | bits
-        )
+        else:
+            # Password-protected format: store the package prefix
+            # sequentially and distribute the encrypted body using
+            # password-derived pseudorandom positions.
 
-        # Put the modified RGB values back into the image.
-        # The PNG alpha channel, if present, remains unchanged.
+            if payload_path.name != PayloadCrypto.WRAPPED_FILENAME:
+                raise ValueError(
+                    "Password-based image placement requires an "
+                    "encrypted toolkit payload."
+                )
+
+            envelope_info = PayloadCrypto.inspect_envelope(
+                payload_bytes
+            )
+
+            encoded_filename = PayloadCodec._validate_filename(
+                payload_path.name
+            )
+
+            prefix_size = (
+                PayloadCodec.HEADER.size
+                + len(encoded_filename)
+                + PayloadCrypto.BOOTSTRAP_SIZE
+            )
+
+            if prefix_size > len(package):
+                raise ValueError(
+                    "Encrypted image payload header is incomplete."
+                )
+
+            prefix = package[:prefix_size]
+            encrypted_body = package[prefix_size:]
+
+            prefix_bits = cls._bytes_to_bits(prefix)
+            body_bits = cls._bytes_to_bits(encrypted_body)
+
+            available_channels = rgb_values.size - prefix_bits.size
+            block_count = available_channels // 8
+
+            if encrypted_body and len(encrypted_body) > block_count:
+                raise ValueError(
+                    "Insufficient image capacity for pseudorandom "
+                    "encrypted payload placement."
+                )
+
+            rgb_values[:prefix_bits.size] = (
+                (rgb_values[:prefix_bits.size] & 0xFE)
+                | prefix_bits
+            )
+
+            if encrypted_body:
+                placement_key = PayloadCrypto.derive_key(
+                    placement_password,
+                    envelope_info["salt"],
+                )
+
+                grouped_bits = body_bits.reshape(-1, 8)
+
+                for byte_index, byte_bits in enumerate(grouped_bits):
+                    block_index = PayloadCrypto.permuted_index(
+                        byte_index,
+                        block_count,
+                        placement_key,
+                    )
+
+                    position = prefix_bits.size + block_index * 8
+
+                    rgb_values[position:position + 8] = (
+                        (rgb_values[position:position + 8] & 0xFE)
+                        | byte_bits
+                    )
+
         pixels[:, :, :3] = rgb_values.reshape(
             pixels.shape[0],
             pixels.shape[1],
@@ -224,9 +331,9 @@ class ImagePayloadProcessor:
                 output_path,
                 format=image_format.upper(),
             )
+
         except Exception:
-            if output_path.exists():
-                output_path.unlink()
+            output_path.unlink(missing_ok=True)
             raise
 
         return output_path
@@ -236,63 +343,157 @@ class ImagePayloadProcessor:
         cls,
         carrier_path: Path,
         output_dir: Path,
+        placement_password: str | None = None,
     ) -> Path:
-        """Recover the payload and validate its package checksum."""
+        """Recover a payload, using its password for encrypted placement."""
 
         carrier_path = Path(carrier_path)
         output_dir = Path(output_dir)
 
         _, _, rgb_values = cls._load_pixels(carrier_path)
 
-        # First read the fixed package header.
         header_size = PayloadCodec.HEADER.size
 
-        header_bytes = cls._read_lsb_bytes(
+        header = cls._read_lsb_bytes(
             rgb_values,
             header_size,
         )
 
-        (
-            magic,
-            version,
-            filename_size,
-            payload_size,
-            _,
-        ) = PayloadCodec.HEADER.unpack(header_bytes)
-
-        if magic != PayloadCodec.MAGIC:
+        # Check the magic identifier first. This preserves the original
+        # error message for ordinary images without an embedded package.
+        if header[:len(PayloadCodec.MAGIC)] != PayloadCodec.MAGIC:
             raise ValueError(
                 "No supported payload package was found in this image."
             )
 
-        if version != PayloadCodec.VERSION:
+        header_info = PayloadCodec.inspect_header(header)
+
+        filename_size = header_info["filename_size"]
+        payload_size = header_info["payload_size"]
+        package_size = header_info["package_size"]
+
+        filename_bytes = cls._read_lsb_bytes(
+            rgb_values,
+            filename_size,
+            start_bit=header_size * 8,
+        )
+
+        try:
+            embedded_filename = filename_bytes.decode("utf-8")
+
+        except UnicodeDecodeError as error:
             raise ValueError(
-                f"Unsupported payload package version: {version}."
-            )
+                "Embedded payload filename is not valid UTF-8."
+            ) from error
+
+        PayloadCodec._validate_filename(embedded_filename)
+
+        payload_start_bit = (
+            header_size + filename_size
+        ) * 8
+
+        is_encrypted_wrapper = False
 
         if (
-            filename_size == 0
-            or filename_size > PayloadCodec.MAX_FILENAME_BYTES
+            embedded_filename == PayloadCrypto.WRAPPED_FILENAME
+            and payload_size >= len(PayloadCrypto.MAGIC)
         ):
-            raise ValueError(
-                "Payload package contains an invalid filename length."
+            first_payload_bytes = cls._read_lsb_bytes(
+                rgb_values,
+                len(PayloadCrypto.MAGIC),
+                start_bit=payload_start_bit,
             )
 
-        PayloadCodec._validate_payload_size(payload_size)
+            is_encrypted_wrapper = (
+                first_payload_bytes == PayloadCrypto.MAGIC
+            )
 
-        package_size = (
-            header_size
-            + filename_size
-            + payload_size
-        )
+        if is_encrypted_wrapper:
 
-        # Read the complete package and verify the checksum.
-        package = cls._read_lsb_bytes(
-            rgb_values,
-            package_size,
-        )
+            if payload_size < PayloadCrypto.BOOTSTRAP_SIZE:
+                raise ValueError(
+                    "Encrypted image payload header is incomplete."
+                )
 
-        recovered = PayloadCodec.decode(package)
+            bootstrap = cls._read_lsb_bytes(
+                rgb_values,
+                PayloadCrypto.BOOTSTRAP_SIZE,
+                start_bit=payload_start_bit,
+            )
+
+            encrypted_header = bootstrap[:PayloadCrypto.HEADER.size]
+
+            encrypted_info = PayloadCrypto.inspect_header(
+                encrypted_header
+            )
+
+            if payload_size != encrypted_info["total_size"]:
+                raise ValueError(
+                    "Encrypted payload length does not match its header."
+                )
+
+            if placement_password is None:
+                raise PasswordRequiredError(
+                    "This image contains a password-protected payload."
+                )
+
+            prefix_size = (
+                header_size
+                + filename_size
+                + PayloadCrypto.BOOTSTRAP_SIZE
+            )
+
+            prefix = cls._read_lsb_bytes(
+                rgb_values,
+                prefix_size,
+            )
+
+            body_size = encrypted_info["ciphertext_size"]
+            prefix_bits = prefix_size * 8
+
+            available_channels = rgb_values.size - prefix_bits
+            block_count = available_channels // 8
+
+            if body_size > block_count:
+                raise ValueError(
+                    "Encrypted payload exceeds the available image capacity."
+                )
+
+            salt_start = PayloadCrypto.HEADER.size
+            salt_end = salt_start + PayloadCrypto.SALT_SIZE
+
+            salt = bootstrap[salt_start:salt_end]
+
+            placement_key = PayloadCrypto.derive_key(
+                placement_password,
+                salt,
+            )
+
+            encrypted_body = cls._read_permuted_bytes(
+                rgb_values,
+                body_size,
+                prefix_bits,
+                placement_key,
+            )
+
+            package = prefix + encrypted_body
+
+            try:
+                recovered = PayloadCodec.decode(package)
+
+            except ValueError:
+                raise ValueError(
+                    "Password is incorrect or image data was modified."
+                ) from None
+
+        else:
+            # Old unencrypted sequential packages remain supported.
+            package = cls._read_lsb_bytes(
+                rgb_values,
+                package_size,
+            )
+
+            recovered = PayloadCodec.decode(package)
 
         output_dir.mkdir(
             parents=True,
@@ -311,7 +512,6 @@ class ImagePayloadProcessor:
                 f"Recovered file already exists: {output_path}"
             )
 
-        # Exclusive creation prevents overwriting existing recovered files.
         with output_path.open("xb") as output_file:
             output_file.write(recovered["payload"])
 

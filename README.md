@@ -1,211 +1,571 @@
 
 # Multi-Format Steganography and Digital Forensics Toolkit
 
-A Python-based toolkit for identifying, analysing and processing digital
-media through a modular plugin architecture.
+A Python-based toolkit for identifying, analysing, embedding and extracting
+hidden data across multiple digital media formats.
 
-The project combines forensic analysis with an initial image
-steganography implementation.
+The project combines digital forensics and steganography through a modular
+architecture. It detects file formats, performs format-specific analysis,
+and supports payload embedding and extraction with optional password-based
+encryption.
 
-## Current Features
+---
 
-### Core Architecture
-- Modular project structure
-- Abstract plugin interface
-- Dynamic plugin discovery
-- Automatic file-format identification
-- JSON analysis reports
-- Command-line interface with analyze, embed and extract operations
+## 1. Project Objectives
 
-### Image Analysis
-- PNG and BMP identification
-- Image dimensions and pixel count
-- RGB and RGBA channel statistics
-- Image metadata inspection using Pillow
-- LSB parity distribution
-- Eight-bit bit-plane analysis
-- Theoretical RGB LSB capacity estimation
+The toolkit is designed to provide two main use-cases.
 
-### Image Payload Processing
-- Versioned payload package support
-- PNG and BMP payload embedding
-- PNG and BMP payload extraction
-- Original filename preservation
-- Payload length validation
-- CRC32 integrity verification
-- Insufficient-capacity rejection
-- Existing-file overwrite protection
-- Original carrier file preservation
+### Use-case 1: Digital Forensic Analysis
 
-The current image payload prototype uses sequential RGB
-least-significant-bit placement. It is not encrypted and is not
-designed to resist detection.
+Analyse a digital media file without requiring the user to know its format
+in advance.
 
-### Metadata and Header Analysis
-- File signature validation
-- PNG end-chunk analysis
-- BMP and WAV declared-size checks
-- Optional ExifTool metadata inspection
-- GPS and MakerNotes excluded from external metadata reports
+The toolkit performs:
 
-### Audio Analysis
-- WAV file identification
-- Channel count and sample rate
-- Sample width and duration
-- PCM validation
-- 8-bit, 16-bit, 24-bit and 32-bit sample decoding
-- Per-channel amplitude and RMS measurements
-- Peak and zero-crossing measurements
-- Dominant frequency and spectral centroid
-- Crest factor and clipping indicators
-- Exact-zero runs
-- Spectral flatness
-- Broad frequency-band energy
+- Automatic file-format identification.
+- File-header and signature inspection.
+- Metadata analysis.
+- Detection of suspicious or appended data.
+- Format-specific forensic analysis.
+- Structured analysis report generation.
 
-### Document Analysis
-- TXT, PDF and DOCX identification
-- Text word, line and character counts
-- Zero-width character inspection
-- Unusual whitespace inspection
-- Mixed-script word indicators
-- PDF metadata and page inspection
-- PDF annotation and form-field counts
-- PDF attachment name listing
-- DOCX metadata and paragraph inspection
-- Hidden text run indicators
-- Tracked insertion and deletion counts
-- DOCX comments, tables, images and embedded-object names
-- External relationship counts
+### Use-case 2: Steganography — Embedding and Extraction
 
-### Payload Package Foundation
-- Versioned binary payload package
-- Original filename field
-- Payload length field
-- CRC32 checksum
-- Payload package validation
-- Capacity calculation
-- Filename validation
-- Truncated and corrupted package rejection
+Allow users to:
 
-## Technologies
+- Select a carrier file.
+- Select a payload file.
+- Optionally protect the payload using a password.
+- Embed the payload using a format-appropriate method.
+- Extract and recover the original payload.
+- Verify payload integrity.
 
-- Python 3.12
-- Pillow
-- NumPy
-- pypdf
-- python-docx
-- Python wave and zipfile modules
-- XML processing
-- ExifTool (optional)
-- pytest
+---
 
-## Project Structure
+## 2. Key Features
 
-- `infosec_toolkit/core`: Core modules and processing components
-- `infosec_toolkit/plugins`: Format-specific plugins
-- `tests`: Automated tests
-- `samples`: Sample input files
-- `outputs`: Generated files and recovered payloads
+### 2.1 Automatic File Detection
 
-## Setup
+The toolkit identifies supported formats using file contents and signatures
+rather than relying only on filename extensions.
 
-Create and activate a virtual environment:
+Supported formats:
+
+| Format | Description |
+|---|---|
+| PNG | Portable Network Graphics |
+| BMP | Bitmap Image |
+| WAV | Waveform Audio |
+| TXT | Plain Text |
+| PDF | Portable Document Format |
+| DOCX | Word Document |
+
+The toolkit also validates whether the detected format matches the
+file extension before payload processing.
+
+### 2.2 Plugin-Based Architecture
+
+The project separates the core processing logic from format-specific
+analysis and processing functionality.
+
+The plugin architecture provides:
+
+- Plugin discovery through the plugin manager.
+- Format-specific analysis.
+- A common processing workflow.
+- Separate modules for payload embedding and extraction.
+- Reusable core components.
+
+The current payload processor dispatches the six supported formats
+to their corresponding processors.
+
+### 2.3 Digital Forensic Analysis
+
+The toolkit provides format identification, metadata inspection,
+header analysis and format-specific investigations.
+
+#### Image Analysis
+
+- Pixel statistics.
+- RGB channel information.
+- Bit-plane inspection.
+- Least Significant Bit (LSB) analysis.
+- Image-specific forensic inspection.
+
+#### Audio Analysis
+
+- Audio metadata inspection.
+- Signal and sample analysis.
+- Frequency and amplitude-related inspection.
+- PCM sample analysis.
+- Audio-specific forensic inspection.
+
+#### Document Analysis
+
+- PDF and DOCX structural inspection.
+- Metadata inspection.
+- Embedded object and attachment inspection.
+- Hidden-text inspection.
+- Zero-width and unusual Unicode character detection.
+- Format-specific document analysis.
+
+#### Metadata and Header Analysis
+
+The toolkit includes metadata and header analysis components.
+
+ExifTool can be used for additional metadata inspection when it is
+installed and available on the system.
+
+---
+
+## 3. Payload Embedding and Extraction
+
+The toolkit supports six carrier formats.
+
+### 3.1 PNG and BMP
+
+Method: Least Significant Bit (LSB) embedding.
+
+- Payload bits are stored in RGB colour channels.
+- The dimensions of the image remain unchanged.
+- The payload package includes an identifier, version, original filename,
+  payload length and CRC32 checksum.
+- Carrier capacity is checked before embedding.
+- Password-protected payloads use password-derived pseudorandom placement
+  for encrypted payload data.
+
+### 3.2 WAV
+
+Method: PCM sample LSB embedding.
+
+Supported sample widths:
+
+- 8-bit PCM.
+- 16-bit PCM.
+- 24-bit PCM.
+- 32-bit integer PCM.
+
+The implementation modifies the least significant bit of selected
+PCM sample bytes.
+
+IEEE floating-point and extensible WAV formats are not supported.
+
+### 3.3 TXT
+
+Method: Zero-width Unicode encoding.
+
+- Binary payload data is converted into invisible Unicode characters.
+- The encoded data is placed between dedicated markers.
+- The carrier's readable text is retained.
+- UTF-8 and BOM-marked UTF-16 text are supported.
+
+### 3.4 PDF
+
+Method: Embedded-file attachment.
+
+The toolkit stores its payload package as a PDF attachment.
+
+This is an attachment-based method, not image-style LSB embedding.
+
+### 3.5 DOCX
+
+Method: ZIP package entry.
+
+The toolkit adds an additional payload entry to the DOCX ZIP package
+without changing the document's visible body text.
+
+Applications may remove unrecognised package entries when saving a
+modified document.
+
+---
+
+## 4. Password Protection
+
+The toolkit supports optional password-based encryption.
+
+### Cryptographic Components
+
+| Component | Purpose |
+|---|---|
+| Argon2id | Password-based key derivation |
+| AES-256-GCM | Authenticated payload encryption |
+| Random salt | Makes each derived key unique |
+| Random nonce | Provides a fresh encryption nonce |
+| HMAC-SHA256 | Supports keyed pseudorandom image placement |
+| CRC32 | Legacy package corruption detection |
+
+### Embedding with a Password
+
+Example:
 
 ```bash
-python -m venv .venv
+python -m infosec_toolkit.payload_cli embed carrier.png secret.pdf --output protected.png --encrypt
+```
+
+The toolkit:
+
+1. Requests a password.
+2. Requests password confirmation.
+3. Builds a payload package containing the original filename and contents.
+4. Derives an encryption key using Argon2id.
+5. Encrypts the package using AES-256-GCM.
+6. Embeds the encrypted data into the selected carrier.
+
+Passwords are entered through hidden terminal prompts.
+
+### Extraction with a Password
+
+Example:
+
+```bash
+python -m infosec_toolkit.payload_cli extract protected.png --output-dir outputs/recovered
+```
+
+The toolkit:
+
+1. Identifies the carrier format.
+2. Extracts the embedded package.
+3. Detects whether the package is encrypted.
+4. Requests the password.
+5. Derives the encryption key.
+6. Authenticates and decrypts the encrypted package.
+7. Verifies the recovered package.
+8. Restores the original file using its original filename.
+
+The recovered file can then be opened normally.
+
+### Security Properties
+
+- Passwords are not stored in the carrier.
+- Incorrect passwords are rejected.
+- Modified encrypted data is rejected.
+- Salt and nonce values are generated randomly.
+- The original filename and payload contents are protected by encryption.
+- Existing unencrypted packages remain supported.
+
+Losing the password means the encrypted payload cannot be recovered.
+
+Encryption protects payload contents but does not guarantee that the
+existence of embedded data cannot be detected.
+
+---
+
+## 5. Project Architecture
+
+The project separates the core functionality from format-specific processing.
+
+### Core Components
+
+| Component | Responsibility |
+|---|---|
+| FileDetector | Identifies file formats |
+| PluginManager | Discovers and manages analysis plugins |
+| HeaderAnalyzer | Inspects file headers |
+| ExifToolAnalyzer | Inspects external metadata |
+| PayloadCodec | Creates and validates payload packages |
+| PayloadCrypto | Provides password-based encryption and decryption |
+| PayloadProcessor | Coordinates payload embedding and extraction |
+| ImagePayloadProcessor | Handles PNG and BMP payloads |
+| AudioPayloadProcessor | Handles WAV payloads |
+| TextPayloadProcessor | Handles TXT payloads |
+| DocumentPayloadProcessor | Handles PDF and DOCX payloads |
+
+### Processing Workflow
+
+```text
+                 USER INPUT
+                     |
+                     v
+               FILE DETECTION
+                     |
+                     v
+              FORMAT VALIDATION
+                     |
+                     v
+              CORE PROCESSOR
+                     |
+          +----------+----------+
+          |                     |
+          v                     v
+     ANALYSIS              EMBED / EXTRACT
+          |                     |
+          v                     v
+    PLUGIN MANAGER        PAYLOAD PROCESSOR
+          |                     |
+          v                     v
+   FORMAT ANALYSIS        FORMAT PROCESSOR
+          |                     |
+          v                     v
+    REPORT OUTPUT        RECOVERED / EMBEDDED
+```
+
+### Password-Protected Workflow
+
+```text
+              ORIGINAL PAYLOAD
+                     |
+                     v
+              PAYLOAD PACKAGE
+                     |
+                     v
+                ARGON2ID
+                     |
+                     v
+              DERIVED KEY
+                     |
+                     v
+              AES-256-GCM
+                     |
+                     v
+             ENCRYPTED PACKAGE
+                     |
+                     v
+             CARRIER PROCESSOR
+                     |
+                     v
+             PROTECTED CARRIER
+```
+
+---
+
+## 6. Technology Stack
+
+| Technology | Purpose |
+|---|---|
+| Python | Main programming language |
+| Pillow | Image processing |
+| NumPy | Numerical and image analysis |
+| pypdf | PDF processing |
+| python-docx | DOCX processing |
+| wave / struct | WAV processing |
+| cryptography | Argon2id and AES-GCM |
+| ExifTool | External metadata analysis |
+| pytest | Automated testing |
+| Git and GitHub | Version control |
+
+---
+
+## 7. Installation
+
+### Requirements
+
+- Python 3.10 or newer.
+- Git.
+- VS Code.
+- WSL or a Linux environment is recommended.
+
+### Clone the Repository
+
+```bash
+git clone https://github.com/26je0585/infosec-toolkit.git
+```
+
+Move into the project directory:
+
+```bash
+cd infosec-toolkit
+```
+
+### Create a Virtual Environment
+
+```bash
+python3 -m venv .venv
+```
+
+Activate it:
+
+```bash
 source .venv/bin/activate
 ```
 
-Install dependencies:
+### Install Dependencies
 
 ```bash
+python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
 
-## Command-Line Usage
+---
 
-The application supports three main operations.
+## 8. Command-Line Usage
 
-### 1. Analyze
+The toolkit provides separate command-line interfaces for forensic
+analysis and payload operations.
 
-Analyse a supported file:
+### 8.1 Forensic Analysis CLI
 
-```bash
-python -m infosec_toolkit.cli analyze samples/sample.png
-```
-
-Save the forensic report as JSON:
+Show available commands:
 
 ```bash
-python -m infosec_toolkit.cli analyze samples/sample.png --report outputs/image_report.json
+python -m infosec_toolkit.cli --help
 ```
 
-Supported analysis formats:
-
-- PNG
-- BMP
-- WAV
-- TXT
-- PDF
-- DOCX
-
-The original analysis syntax is also supported:
+Analyse a file:
 
 ```bash
-python -m infosec_toolkit.cli samples/sample.png
+python -m infosec_toolkit.cli analyze sample.png
 ```
 
-### 2. Embed
-
-Embed a payload file into a PNG or BMP carrier:
+Save a JSON report:
 
 ```bash
-python -m infosec_toolkit.cli embed samples/carrier.png samples/secret.txt --output outputs/embedded.png
+python -m infosec_toolkit.cli analyze sample.png --report reports/analysis.json
 ```
 
-The command:
-1. Identifies the carrier image.
-2. Creates a versioned payload package.
-3. Checks image capacity.
-4. Embeds the package into the image.
-5. Saves a new output image.
+### 8.2 Payload CLI
 
-### 3. Extract
-
-Extract a payload from a PNG or BMP carrier:
+Show available commands:
 
 ```bash
-python -m infosec_toolkit.cli extract outputs/embedded.png --output outputs/recovered/
+python -m infosec_toolkit.payload_cli --help
 ```
 
-The command:
-1. Identifies the carrier image.
-2. Reads the stored payload package.
-3. Validates the package.
-4. Checks the CRC32 checksum.
-5. Recovers the original file.
-6. Saves it in the requested output directory.
-
-Readable UTF-8 text files with `.txt` or `.md` extensions receive
-a small terminal preview after extraction.
-
-The output directory is created automatically when needed.
-
-## Run Tests
-
-Run the automated test suite:
+Embed a payload without password protection:
 
 ```bash
-pytest -q
+python -m infosec_toolkit.payload_cli embed carrier.png secret.txt --output output.png
 ```
 
-## Important Limitations
+Extract a payload:
 
-- Payload embedding and extraction currently support PNG and BMP only.
-- Audio and document plugins currently provide forensic analysis.
-- Password-based authenticated encryption has not yet been implemented.
-- CRC32 detects accidental corruption; it is not cryptographic authentication.
-- The current image embedding method is a basic prototype and is not
-  designed to resist steganalysis.
-- Forensic indicators require human interpretation and do not prove
-  that a file is malicious.
+```bash
+python -m infosec_toolkit.payload_cli extract output.png --output-dir outputs/recovered
+```
+
+Embed with password protection:
+
+```bash
+python -m infosec_toolkit.payload_cli embed carrier.png secret.txt --output protected.png --encrypt
+```
+
+Extract a password-protected payload:
+
+```bash
+python -m infosec_toolkit.payload_cli extract protected.png --output-dir outputs/recovered
+```
+
+The toolkit requests the password when required.
+
+---
+
+## 9. Testing
+
+The project uses pytest for automated testing.
+
+Run all tests:
+
+```bash
+python -m pytest -q
+```
+
+Check Python syntax:
+
+```bash
+python -m compileall -q infosec_toolkit tests
+```
+
+Check code formatting and whitespace errors in Git:
+
+```bash
+git diff --check
+```
+
+### Test Coverage
+
+The tests cover:
+
+- File-format detection.
+- Plugin functionality.
+- Header and metadata analysis.
+- Payload package encoding and decoding.
+- Image payload embedding and extraction.
+- Audio payload embedding and extraction.
+- Text payload embedding and extraction.
+- PDF and DOCX payload processing.
+- Password-based encryption and decryption.
+- Incorrect password handling.
+- Encrypted data modification detection.
+- Payload integrity checks.
+- Carrier capacity validation.
+
+---
+
+## 10. Demonstration
+
+A complete demonstration follows this workflow:
+
+1. Create or select a carrier file.
+2. Select an original payload file.
+3. Embed the payload into the carrier.
+4. Enable password protection when required.
+5. Extract the payload using the same carrier.
+6. Enter the password when requested.
+7. Recover the payload under its original filename.
+8. Compare the recovered contents with the original.
+
+The demonstration should verify that the recovered payload matches
+the original file.
+
+---
+
+## 11. Limitations
+
+- Image capacity depends on available RGB channels.
+- WAV processing supports uncompressed integer PCM, not floating-point audio.
+- TXT processing uses detectable zero-width Unicode markers.
+- PDF payloads are stored as attachments.
+- DOCX payloads are stored as additional ZIP entries.
+- Some document applications may remove unreferenced DOCX entries.
+- Password-protected payloads cannot be recovered without the correct password.
+- Encryption does not guarantee that embedded data is undetectable.
+- CRC32 is a corruption check and is not a cryptographic security mechanism.
+
+---
+
+## 12. Future Enhancements
+
+The following items are stretch goals and are not part of the current
+core implementation:
+
+### Video Steganography
+
+- Frame-based payload embedding.
+- Video metadata and stream analysis.
+- Capacity estimation.
+- Lossless output validation.
+
+### Archive and Container Forensics
+
+- Nested archive inspection.
+- Extra-file detection.
+- ZIP structure and metadata inconsistency detection.
+- Additional container formats.
+
+### Further Improvements
+
+- Expand the common plugin interface to support automatic discovery
+  of analysis, embedding and extraction operations.
+- Add more file formats.
+- Improve forensic reporting.
+- Expand real-world carrier testing.
+
+---
+
+## 13. Project Scope
+
+The main project focuses on two capabilities:
+
+1. Digital forensic analysis of supported media formats.
+2. Multi-format steganography with optional password protection.
+
+Video and archive processing are planned stretch goals.
+
+---
+
+## 14. Author
+
+**Project:** Multi-Format Steganography and Digital Forensics Toolkit
+
+**Repository:** https://github.com/26je0585/infosec-toolkit
+
+Developed as an academic project.

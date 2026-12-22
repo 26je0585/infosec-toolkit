@@ -1,9 +1,12 @@
+
 from __future__ import annotations
 
 import argparse
 import sys
+from getpass import getpass
 from pathlib import Path
 
+from .core.payload_crypto import PasswordRequiredError
 from .core.payload_processor import PayloadProcessor
 
 
@@ -11,8 +14,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="infosec-payload",
         description=(
-            "Embed and extract custom payload packages "
-            "in supported media carriers."
+            "Embed and extract payload packages in supported media carriers."
         ),
     )
 
@@ -46,6 +48,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="New output carrier path",
     )
 
+    embed_parser.add_argument(
+        "--encrypt",
+        action="store_true",
+        help="Encrypt the payload with a password before embedding.",
+    )
+
     extract_parser = commands.add_parser(
         "extract",
         help="Recover a payload from a carrier.",
@@ -54,7 +62,7 @@ def build_parser() -> argparse.ArgumentParser:
     extract_parser.add_argument(
         "carrier",
         type=Path,
-        help="Carrier containing the custom payload package",
+        help="Carrier containing the payload",
     )
 
     extract_parser.add_argument(
@@ -74,19 +82,54 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.command == "embed":
+            password = None
+
+            if args.encrypt:
+                password = getpass("New payload password: ")
+                confirmation = getpass("Confirm payload password: ")
+
+                if password != confirmation:
+                    raise ValueError(
+                        "The two passwords do not match."
+                    )
+
+                if not password:
+                    raise ValueError(
+                        "Password cannot be empty."
+                    )
+
             result = PayloadProcessor.embed(
                 args.carrier,
                 args.payload,
                 args.output,
+                password=password,
             )
 
-            print(f"Embedding successful: {result}")
+            if args.encrypt:
+                print(f"Password-protected embedding successful: {result}")
+            else:
+                print(f"Embedding successful: {result}")
 
         else:
-            result = PayloadProcessor.extract(
-                args.carrier,
-                args.output_dir,
-            )
+            try:
+                result = PayloadProcessor.extract(
+                    args.carrier,
+                    args.output_dir,
+                )
+
+            except PasswordRequiredError:
+                password = getpass("Enter payload password: ")
+
+                if not password:
+                    raise ValueError(
+                        "A password is required to extract this payload."
+                    )
+
+                result = PayloadProcessor.extract(
+                    args.carrier,
+                    args.output_dir,
+                    password=password,
+                )
 
             print(f"Extraction successful: {result}")
 
@@ -97,6 +140,7 @@ def main(argv: list[str] | None = None) -> int:
         FileExistsError,
         ValueError,
         OSError,
+        EOFError,
     ) as error:
         print(
             f"Error: {error}",
