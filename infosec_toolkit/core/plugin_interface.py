@@ -1,3 +1,4 @@
+from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -5,31 +6,34 @@ from typing import Any
 
 
 class BasePlugin(ABC):
-    """
-    Common interface that every format-specific plugin must follow.
-    """
+    """Contract implemented by each independently discoverable format plugin."""
 
     @property
     @abstractmethod
     def name(self) -> str:
-        """Return the plugin name."""
-        pass
+        """Human-readable plugin name."""
 
     @property
     @abstractmethod
     def supported_formats(self) -> tuple[str, ...]:
-        """Return the file formats supported by this plugin."""
-        pass
+        """File extensions handled by this plugin, without leading dots."""
 
     def supports_format(self, file_format: str) -> bool:
-        """Check whether this plugin supports a given format."""
-        normalized_format = file_format.lower().lstrip(".")
-        return normalized_format in self.supported_formats
+        normalized = file_format.lower().lstrip(".")
+        return normalized in {value.lower().lstrip(".") for value in self.supported_formats}
+
+    def detect_format(self, carrier_path: Path) -> str | None:
+        """Identify this plugin's format from content when overridden.
+
+        The default is a conservative extension fallback. Plugins that can
+        inspect signatures or parse their format should override this method.
+        """
+        suffix = carrier_path.suffix.lower().lstrip(".")
+        return suffix if self.supports_format(suffix) else None
 
     @abstractmethod
     def analyze(self, carrier_path: Path) -> dict[str, Any]:
-        """Analyze a carrier file and return the findings."""
-        pass
+        """Return format-specific forensic findings."""
 
     @abstractmethod
     def embed(
@@ -39,8 +43,7 @@ class BasePlugin(ABC):
         output_path: Path,
         password: str | None = None,
     ) -> Path:
-        """Embed a payload into a carrier and return the output path."""
-        pass
+        """Embed a payload and return the newly created carrier."""
 
     @abstractmethod
     def extract(
@@ -49,5 +52,4 @@ class BasePlugin(ABC):
         output_dir: Path,
         password: str | None = None,
     ) -> Path:
-        """Extract a payload and return the extracted file path."""
-        pass
+        """Extract a payload and return the recovered file path."""

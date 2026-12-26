@@ -1,32 +1,36 @@
-# Python
+# Python bytecode and caches
 __pycache__/
 *.py[cod]
 *.pyo
-
-# Virtual environment
-.venv/
-venv/
-
-# Test and coverage
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .coverage
 htmlcov/
 
-# Generated files
-outputs/*
-!outputs/.gitkeep
+# Virtual environments
+.venv/
+venv/
+env/
 
-reports/*
+# Generated reports and outputs
+outputs/**
+!outputs/.gitkeep
+reports/**
 !reports/.gitkeep
 
-# IDE
+# Local environment files and secrets
+.env
+.env.*
+!.env.example
+
+# Editors and operating systems
 .vscode/
 .idea/
-
-# Operating system
 .DS_Store
 Thumbs.db
 
-# Secrets
-.env
-.env.*
+# Build artifacts
+build/
+dist/
+*.egg-info/

@@ -308,3 +308,5 @@ class AudioPayloadProcessor:
         output_path.write_bytes(recovered["payload"])
 
         return output_path
+
+        return output_path

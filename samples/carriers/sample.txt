@@ -1,0 +1,3 @@
+Infosec Toolkit text carrier sample.
+This document is used to demonstrate zero-width Unicode payload embedding.
+Keep this visible text intact when extracting the embedded file.

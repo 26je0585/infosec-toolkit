@@ -1,26 +1,37 @@
+from __future__ import annotations
 
 from importlib import import_module
 from inspect import isclass
 from pkgutil import walk_packages
+from pathlib import Path
+from types import ModuleType
 
 from .plugin_interface import BasePlugin
 
 
 class PluginManager:
-    """Discover plugins and maintain a format-to-plugin registry."""
+    """Discover and register plugins without a format-specific core switch."""
 
-    def __init__(
-        self,
-        package_name: str = "infosec_toolkit.plugins",
-    ):
+    def __init__(self, package_name: str = "infosec_toolkit.plugins") -> None:
         self.package_name = package_name
         self.registry: dict[str, BasePlugin] = {}
+        self.plugins: list[BasePlugin] = []
+
+    @staticmethod
+    def _plugin_classes(module: ModuleType):
+        for candidate in vars(module).values():
+            if (
+                isclass(candidate)
+                and issubclass(candidate, BasePlugin)
+                and candidate is not BasePlugin
+                and candidate.__module__ == module.__name__
+            ):
+                yield candidate
 
     def discover_plugins(self) -> dict[str, BasePlugin]:
-        """Find, load and register all available plugins."""
-
+        """Import plugin modules and register their declared formats."""
         self.registry.clear()
-
+        self.plugins.clear()
         package = import_module(self.package_name)
 
         for module_info in walk_packages(
@@ -28,47 +39,68 @@ class PluginManager:
             prefix=package.__name__ + ".",
         ):
             module = import_module(module_info.name)
-
-            for candidate in vars(module).values():
-
-                if (
-                    isclass(candidate)
-                    and issubclass(candidate, BasePlugin)
-                    and candidate is not BasePlugin
-                    and candidate.__module__ == module.__name__
-                ):
-                    plugin = candidate()
-
-                    for file_format in plugin.supported_formats:
-                        normalized_format = (
-                            file_format.lower().lstrip(".")
+            for candidate in self._plugin_classes(module):
+                plugin = candidate()
+                formats = tuple(
+                    value.lower().lstrip(".")
+                    for value in plugin.supported_formats
+                )
+                if not formats or any(not value for value in formats):
+                    raise ValueError(f"Plugin {plugin.name!r} declares an empty format.")
+                for file_format in formats:
+                    if file_format in self.registry:
+                        other = self.registry[file_format]
+                        raise ValueError(
+                            f"Duplicate plugin for {file_format}: {other.name} and {plugin.name}."
                         )
-
-                        if not normalized_format:
-                            raise ValueError("Plugin has an empty format.")
-
-                        if normalized_format in self.registry:
-                            raise ValueError(
-                                f"Duplicate plugin for {normalized_format}"
-                            )
-
-                        self.registry[normalized_format] = plugin
-
+                    self.registry[file_format] = plugin
+                self.plugins.append(plugin)
         return self.registry
 
+    def detect_file(self, file_path: Path) -> tuple[BasePlugin, str]:
+        """Ask discovered plugins to identify a file from its content.
+
+        Returns the selected plugin and detected format. A newly added plugin
+        can participate by implementing its own detect_format method.
+        """
+        path = Path(file_path)
+        if not path.exists():
+            raise FileNotFoundError(f"File not found: {path}")
+        if not path.is_file():
+            raise ValueError("The supplied path is not a file.")
+        matches: list[tuple[BasePlugin, str]] = []
+        for plugin in self.get_plugins():
+            detected = plugin.detect_format(path)
+            if detected is None:
+                continue
+            normalized = detected.lower().lstrip(".")
+            if not plugin.supports_format(normalized):
+                raise ValueError(
+                    f"Plugin {plugin.name!r} detected unsupported format {normalized!r}."
+                )
+            matches.append((plugin, normalized))
+        if not matches:
+            raise ValueError(f"Unsupported or unrecognized file format: {path.name}")
+        if len(matches) > 1:
+            names = ", ".join(plugin.name for plugin, _ in matches)
+            raise ValueError(f"More than one plugin recognized {path.name}: {names}")
+        return matches[0]
+
     def get_plugin(self, file_format: str) -> BasePlugin:
-        """Return the plugin responsible for a given format."""
-
-        normalized_format = file_format.lower().lstrip(".")
-
+        normalized = file_format.lower().lstrip(".")
+        if not self.registry:
+            self.discover_plugins()
         try:
-            return self.registry[normalized_format]
+            return self.registry[normalized]
         except KeyError:
-            raise ValueError(
-                f"No plugin registered for {normalized_format}"
-            ) from None
+            raise ValueError(f"No plugin registered for {normalized}.") from None
 
     def get_supported_formats(self) -> tuple[str, ...]:
-        """Return all registered file formats."""
-
+        if not self.registry:
+            self.discover_plugins()
         return tuple(sorted(self.registry))
+
+    def get_plugins(self) -> tuple[BasePlugin, ...]:
+        if not self.plugins:
+            self.discover_plugins()
+        return tuple(self.plugins)

@@ -1,318 +1,201 @@
-
 from __future__ import annotations
 
 import argparse
-import json
 import sys
+from getpass import getpass
 from pathlib import Path
-from typing import Any
 
 from .core.exiftool_analyzer import ExifToolAnalyzer
-from .core.file_detector import FileDetector
 from .core.header_analyzer import HeaderAnalyzer
+from .core.payload_crypto import PasswordRequiredError
+from .core.payload_processor import PayloadProcessor
 from .core.plugin_manager import PluginManager
-
-
-IMAGE_FORMATS = {"png", "bmp"}
-TEXT_PREVIEW_EXTENSIONS = {".txt", ".md"}
-MAX_TEXT_PREVIEW_BYTES = 4096
+from .core.reporting import render_report, write_json_report, write_text_report
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Create the command-line interface with three operations."""
-
     parser = argparse.ArgumentParser(
-        description=(
-            "Multi-Format Steganography and Digital Forensics Toolkit"
-        ),
-        epilog=(
-            "Available operations: analyze, embed and extract."
-        ),
+        prog="infosec-toolkit",
+        description="Multi-Format Steganography and Digital Forensics Toolkit",
+        epilog="Run without a command to open the interactive menu.",
     )
+    commands = parser.add_subparsers(dest="command")
 
-    subparsers = parser.add_subparsers(
-        dest="command",
-        required=True,
-    )
+    analyze = commands.add_parser("analyze", aliases=["analyse"], help="Run complete forensic analysis.")
+    analyze.add_argument("file", type=Path, help="File to identify and analyse.")
+    analyze.add_argument("--report", type=Path, help="Save the complete JSON report.")
+    analyze.add_argument("--text-report", type=Path, help="Save a formatted human-readable report.")
+    analyze.add_argument("--no-exiftool", action="store_true", help="Skip optional ExifTool metadata inspection.")
 
-    # ANALYZE COMMAND
-    analyze_parser = subparsers.add_parser(
-        "analyze",
-        help="Perform forensic analysis on a supported file.",
-    )
+    embed = commands.add_parser("embed", help="Embed a payload in any supported carrier.")
+    embed.add_argument("carrier", type=Path, help="Carrier file: PNG, BMP, WAV, TXT, PDF or DOCX.")
+    embed.add_argument("payload", type=Path, help="File to embed.")
+    embed.add_argument("--output", "-o", type=Path, required=True, help="New carrier output path.")
+    embed.add_argument("--encrypt", action="store_true", help="Protect the payload with a password.")
 
-    analyze_parser.add_argument(
-        "file",
-        type=Path,
-        help="Path of the file to analyze.",
-    )
-
-    analyze_parser.add_argument(
-        "--report",
-        type=Path,
-        help="Optional path to save the JSON analysis report.",
-    )
-
-    # EMBED COMMAND
-    embed_parser = subparsers.add_parser(
-        "embed",
-        help="Embed a payload file into a PNG or BMP image.",
-    )
-
-    embed_parser.add_argument(
-        "carrier",
-        type=Path,
-        help="PNG or BMP image used as the carrier.",
-    )
-
-    embed_parser.add_argument(
-        "payload",
-        type=Path,
-        help="File whose contents should be embedded.",
-    )
-
-    embed_parser.add_argument(
-        "--output",
-        type=Path,
-        required=True,
-        help="Path where the new image will be saved.",
-    )
-
-    # EXTRACT COMMAND
-    extract_parser = subparsers.add_parser(
-        "extract",
-        help="Extract a payload from a PNG or BMP image.",
-    )
-
-    extract_parser.add_argument(
-        "carrier",
-        type=Path,
-        help="PNG or BMP image containing the payload.",
-    )
-
-    extract_parser.add_argument(
-        "--output",
-        type=Path,
-        required=True,
-        help="Directory where the recovered file will be saved.",
-    )
+    extract = commands.add_parser("extract", help="Extract an embedded payload.")
+    extract.add_argument("carrier", type=Path, help="Carrier file containing the payload.")
+    extract.add_argument("--output-dir", "-d", type=Path, default=Path("outputs/recovered"), help="Directory for the recovered file.")
 
     return parser
 
 
-def _discover_image_plugin(
-    carrier_path: Path,
-    manager: PluginManager,
-) -> tuple[str, Any]:
-    """Identify the carrier and return its registered image plugin."""
-
-    detector = FileDetector()
-    detected_format = detector.detect(carrier_path)
-
-    if detected_format not in IMAGE_FORMATS:
-        raise ValueError(
-            "Payload embedding and extraction currently support "
-            "PNG and BMP images only."
-        )
-
-    manager.discover_plugins()
-
-    plugin = manager.get_plugin(detected_format)
-
-    return detected_format, plugin
-
-
-def _run_analysis(args: argparse.Namespace) -> None:
-    """Run the existing forensic analysis workflow."""
-
-    detector = FileDetector()
-    header_analyzer = HeaderAnalyzer()
-    exiftool_analyzer = ExifToolAnalyzer()
+def _run_analysis(args: argparse.Namespace) -> dict[str, Any]:
     manager = PluginManager()
-
-    detected_format = detector.detect(args.file)
+    manager.discover_plugins()
+    plugin, detected_format = manager.detect_file(args.file)
 
     print(f"\nDetected format: {detected_format.upper()}")
-
-    header_findings = header_analyzer.analyze(
-        args.file,
-        detected_format,
-    )
-
-    print("\nHeader analysis:")
-    print(
-        json.dumps(
-            header_findings,
-            indent=2,
-            ensure_ascii=False,
-        )
-    )
-
-    manager.discover_plugins()
-
-    print(
-        "\nSupported plugin formats:",
-        ", ".join(manager.get_supported_formats()) or "None",
-    )
-
-    plugin = manager.get_plugin(detected_format)
-
     print(f"Selected plugin: {plugin.name}")
 
     findings = plugin.analyze(args.file)
+    findings["header_analysis"] = HeaderAnalyzer().analyze(args.file, detected_format)
+    if not args.no_exiftool:
+        findings["external_metadata"] = ExifToolAnalyzer().analyze(args.file)
 
-    findings["header_analysis"] = header_findings
-
-    external_metadata = exiftool_analyzer.analyze(args.file)
-
-    findings["external_metadata"] = external_metadata
-
-    print("\nExifTool status:", external_metadata["status"])
-
-    if external_metadata["status"] == "completed":
-        print("ExifTool metadata analysis completed.")
-    else:
-        print(external_metadata["message"])
-
-    report_json = json.dumps(
-        findings,
-        indent=2,
-        ensure_ascii=False,
-    )
-
-    print("\nMedia analysis report:")
-    print(report_json)
+    human_report = render_report(findings, title=f"{detected_format.upper()} FORENSIC ANALYSIS")
+    print("\n" + human_report)
 
     if args.report:
-        args.report.parent.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
-        args.report.write_text(
-            report_json,
-            encoding="utf-8",
-        )
-
-        print(f"\nReport saved to: {args.report}")
+        write_json_report(findings, args.report)
+        print(f"\nComplete JSON report saved to: {args.report}")
+    if args.text_report:
+        write_text_report(findings, args.text_report, title=f"{detected_format.upper()} FORENSIC ANALYSIS")
+        print(f"Human-readable report saved to: {args.text_report}")
+    return findings
 
 
-def _run_embedding(args: argparse.Namespace) -> None:
-    """Embed a payload file into a PNG or BMP carrier."""
+def _request_new_password() -> str:
+    password = getpass("New payload password: ")
+    confirmation = getpass("Confirm payload password: ")
+    if password != confirmation:
+        raise ValueError("The two passwords do not match.")
+    if len(password) < 8:
+        raise ValueError("Password must contain at least 8 characters.")
+    return password
 
-    manager = PluginManager()
 
-    detected_format, plugin = _discover_image_plugin(
-        args.carrier,
-        manager,
-    )
-
-    print(f"\nDetected carrier format: {detected_format.upper()}")
-    print(f"Selected plugin: {plugin.name}")
-
-    output_path = plugin.embed(
+def _run_embedding(args: argparse.Namespace) -> Path:
+    password = _request_new_password() if args.encrypt else None
+    output_path = PayloadProcessor.embed(
         args.carrier,
         args.payload,
         args.output,
+        password=password,
     )
-
     print("\nEmbedding successful!")
-    print(f"Carrier image: {args.carrier}")
-    print(f"Payload file: {args.payload}")
-    print(f"Output image: {output_path}")
+    selected_plugin = PayloadProcessor._get_plugin(args.carrier)
+    print(f"Carrier plugin: {selected_plugin.name}")
+    print(f"Carrier: {args.carrier}")
+    print(f"Payload: {args.payload}")
+    print(f"Password protection: {'Enabled' if password is not None else 'Disabled'}")
+    print(f"Output carrier: {output_path}")
+    return output_path
 
 
-def _display_text_preview(recovered_path: Path) -> None:
-    """Display a small preview when the recovered file is readable text."""
-
-    if recovered_path.suffix.lower() not in TEXT_PREVIEW_EXTENSIONS:
-        return
-
-    raw_data = recovered_path.read_bytes()
-
-    preview_data = raw_data[:MAX_TEXT_PREVIEW_BYTES]
-
+def _run_extraction(args: argparse.Namespace) -> Path:
     try:
-        preview_text = preview_data.decode("utf-8")
-    except UnicodeDecodeError:
-        return
-
-    print("\nRecovered text:")
-    print(preview_text)
-
-    if len(raw_data) > MAX_TEXT_PREVIEW_BYTES:
-        print("\nText preview truncated to 4096 bytes.")
-
-
-def _run_extraction(args: argparse.Namespace) -> None:
-    """Extract a payload and save it in the requested directory."""
-
-    manager = PluginManager()
-
-    detected_format, plugin = _discover_image_plugin(
-        args.carrier,
-        manager,
-    )
-
-    print(f"\nDetected carrier format: {detected_format.upper()}")
-    print(f"Selected plugin: {plugin.name}")
-
-    recovered_path = plugin.extract(
-        args.carrier,
-        args.output,
-    )
-
+        recovered_path = PayloadProcessor.extract(args.carrier, args.output_dir)
+    except PasswordRequiredError:
+        password = getpass("Enter payload password: ")
+        if not password:
+            raise ValueError("A password is required to extract this payload.")
+        recovered_path = PayloadProcessor.extract(
+            args.carrier,
+            args.output_dir,
+            password=password,
+        )
     print("\nExtraction successful!")
     print(f"Recovered file: {recovered_path}")
     print(f"Saved directory: {recovered_path.parent}")
-    print(f"Recovered size: {recovered_path.stat().st_size} bytes")
+    print(f"Recovered size: {recovered_path.stat().st_size:,} bytes")
+    if recovered_path.suffix.lower() in {".txt", ".md", ".csv", ".json"}:
+        try:
+            content = recovered_path.read_text(encoding="utf-8")
+            preview = content[:2000]
+            print("\nRecovered text preview")
+            print("-" * 40)
+            print(preview)
+            if len(content) > len(preview):
+                print("\n[Preview shortened. The complete file is saved above.]")
+        except (UnicodeDecodeError, OSError):
+            pass
+    return recovered_path
 
-    _display_text_preview(recovered_path)
+
+def _interactive_menu() -> int:
+    while True:
+        print("\n" + "=" * 62)
+        print("INFOSEC TOOLKIT".center(62))
+        print("Multi-Format Steganography & Digital Forensics".center(62))
+        print("=" * 62)
+        print("1. Analyse a file")
+        print("2. Embed a payload")
+        print("3. Extract a payload")
+        print("4. List supported formats")
+        print("5. Exit")
+        choice = input("\nChoose an option [1-5]: ").strip()
+        try:
+            if choice == "1":
+                file_path = Path(input("File to analyse: ").strip().strip('"'))
+                report_path = input("JSON report path (Enter to skip): ").strip().strip('"')
+                text_path = input("Text report path (Enter to skip): ").strip().strip('"')
+                args = argparse.Namespace(
+                    file=file_path,
+                    report=Path(report_path) if report_path else None,
+                    text_report=Path(text_path) if text_path else None,
+                    no_exiftool=False,
+                )
+                _run_analysis(args)
+            elif choice == "2":
+                carrier = Path(input("Carrier file: ").strip().strip('"'))
+                payload = Path(input("Payload file: ").strip().strip('"'))
+                output = Path(input("New carrier output path: ").strip().strip('"'))
+                protect = input("Enable password protection? [y/N]: ").strip().lower() in {"y", "yes"}
+                args = argparse.Namespace(carrier=carrier, payload=payload, output=output, encrypt=protect)
+                _run_embedding(args)
+            elif choice == "3":
+                carrier = Path(input("Carrier file: ").strip().strip('"'))
+                output_dir_raw = input("Output directory [outputs/recovered]: ").strip().strip('"')
+                args = argparse.Namespace(carrier=carrier, output_dir=Path(output_dir_raw) if output_dir_raw else Path("outputs/recovered"))
+                _run_extraction(args)
+            elif choice == "4":
+                formats = PayloadProcessor.supported_formats()
+                print("Supported carrier formats: " + ", ".join(value.upper() for value in formats))
+            elif choice == "5":
+                print("Goodbye.")
+                return 0
+            else:
+                print("Please choose a number from 1 to 5.")
+        except (FileNotFoundError, FileExistsError, ValueError, OSError, ImportError) as error:
+            print(f"\nError: {error}", file=sys.stderr)
+        input("\nPress Enter to return to the menu...")
 
 
-def main(argv: list[str] | None = None) -> None:
-    """Run the command-line application."""
+def main(argv: list[str] | None = None) -> int:
+    arguments = list(argv if argv is not None else sys.argv[1:])
+    if not arguments:
+        return _interactive_menu()
 
-    parser = build_parser()
-
-    arguments = list(
-        argv if argv is not None else sys.argv[1:]
-    )
-
-    # Preserve the original command format:
-    # python -m infosec_toolkit.cli samples/image.png
-    #
-    # The old format will automatically be treated as "analyze".
-    commands = {"analyze", "embed", "extract"}
-
-    if (
-        arguments
-        and arguments[0] not in commands
-        and arguments[0] not in {"-h", "--help"}
-    ):
+    # Preserve the original shorthand: `python -m infosec_toolkit.cli file.png`.
+    commands = {"analyze", "analyse", "embed", "extract", "-h", "--help"}
+    if arguments[0] not in commands:
         arguments.insert(0, "analyze")
 
+    parser = build_parser()
     args = parser.parse_args(arguments)
-
     try:
-        if args.command == "analyze":
+        if args.command in {"analyze", "analyse"}:
             _run_analysis(args)
-
         elif args.command == "embed":
             _run_embedding(args)
-
         elif args.command == "extract":
             _run_extraction(args)
-
-    except (
-        FileNotFoundError,
-        ValueError,
-        ImportError,
-        OSError,
-        NotImplementedError,
-    ) as error:
+        return 0
+    except (FileNotFoundError, FileExistsError, ValueError, ImportError, OSError, NotImplementedError) as error:
         parser.error(str(error))
+    return 2
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

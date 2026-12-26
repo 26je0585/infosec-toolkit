@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "infosec-toolkit"
+version = "1.0.0"
+description = "Multi-format steganography and digital forensics toolkit"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "Pillow>=10.0.0",
+    "numpy>=1.26.0",
+    "pypdf>=5.0.0",
+    "python-docx>=1.1.2",
+    "cryptography>=44.0.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+infosec-toolkit = "infosec_toolkit.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["infosec_toolkit*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

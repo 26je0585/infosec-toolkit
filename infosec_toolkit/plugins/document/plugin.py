@@ -10,7 +10,9 @@ from docx import Document as WordDocument
 from pypdf import PdfReader
 
 from ...core.file_detector import FileDetector
+from ...core.document_payload import DocumentPayloadProcessor
 from ...core.plugin_interface import BasePlugin
+from ...core.payload_workflow import embed_with_processor, extract_with_processor
 from .text_analysis import analyze_text_content
 
 
@@ -41,6 +43,13 @@ class DocumentPlugin(BasePlugin):
     @property
     def supported_formats(self) -> tuple[str, ...]:
         return ("txt", "pdf", "docx")
+
+    def detect_format(self, carrier_path: Path) -> str | None:
+        try:
+            detected = FileDetector().detect(Path(carrier_path))
+        except (OSError, ValueError, FileNotFoundError):
+            return None
+        return detected if self.supports_format(detected) else None
 
     def analyze(self, carrier_path: Path) -> dict[str, Any]:
         if not carrier_path.exists():
@@ -141,8 +150,11 @@ class DocumentPlugin(BasePlugin):
                 "extracted_text_character_count": 0,
                 "annotation_count": 0,
                 "text_annotation_count": 0,
+                "annotation_types": {},
+                "annotation_details": [],
                 "form_field_count": 0,
                 "attachment_names": [],
+                "attachment_details": [],
                 "xmp_metadata_present": False,
                 "open_action_present": False,
                 "analysis_limited": False,
@@ -177,8 +189,12 @@ class DocumentPlugin(BasePlugin):
         pages_with_text = 0
         annotation_count = 0
         text_annotation_count = 0
+        extracted_text_parts: list[str] = []
+        annotation_types: dict[str, int] = {}
+        annotation_details: list[dict[str, Any]] = []
+        page_summaries: list[dict[str, Any]] = []
 
-        for page in reader.pages:
+        for page_index, page in enumerate(reader.pages):
 
             if total_text_characters >= MAX_PDF_TEXT_CHARACTERS:
                 result["document"]["analysis_limited"] = True
@@ -198,19 +214,47 @@ class DocumentPlugin(BasePlugin):
 
             page_text = page_text[:remaining]
             total_text_characters += len(page_text)
+            extracted_text_parts.append(page_text)
 
             if page_text.strip():
                 pages_with_text += 1
 
+            page_annotation_count = 0
+            page_image_count = 0
             try:
                 annotations = page.get("/Annots", []) or []
+                page_annotation_count = len(annotations)
+                resources = page.get("/Resources")
+                resources = resources.get_object() if resources is not None else {}
+                xobjects = resources.get("/XObject", {})
+                xobjects = xobjects.get_object() if hasattr(xobjects, "get_object") else xobjects
+                if hasattr(xobjects, "items"):
+                    for _name, xobject_ref in xobjects.items():
+                        xobject = xobject_ref.get_object() if hasattr(xobject_ref, "get_object") else xobject_ref
+                        if str(xobject.get("/Subtype", "")) == "/Image":
+                            page_image_count += 1
+                page_summaries.append({
+                    "page_number": page_index + 1,
+                    "text_character_count": len(page_text),
+                    "contains_extractable_text": bool(page_text.strip()),
+                    "annotation_count": page_annotation_count,
+                    "image_xobject_count": page_image_count,
+                })
 
                 for annotation_reference in annotations:
                     annotation = annotation_reference.get_object()
                     annotation_count += 1
-
-                    if str(annotation.get("/Subtype", "")) == "/Text":
+                    subtype = str(annotation.get("/Subtype", "/Unknown"))
+                    annotation_types[subtype] = annotation_types.get(subtype, 0) + 1
+                    if subtype == "/Text":
                         text_annotation_count += 1
+                    if len(annotation_details) < 500:
+                        annotation_details.append({
+                            "subtype": subtype,
+                            "title": str(annotation.get("/T", ""))[:500],
+                            "contents": str(annotation.get("/Contents", ""))[:2_000],
+                            "page_number": page_index + 1,
+                        })
 
             except Exception:
                 result["notes"].append(
@@ -219,11 +263,20 @@ class DocumentPlugin(BasePlugin):
 
         try:
             attachments = reader.attachments
-            attachment_names = sorted(
-                str(name) for name in attachments.keys()
-            )
+            attachment_names = sorted(str(name) for name in attachments.keys())
+            attachment_details = []
+            for attachment_name in attachment_names:
+                attachment_values = attachments.get(attachment_name, [])
+                if not isinstance(attachment_values, list):
+                    attachment_values = [attachment_values]
+                attachment_details.append({
+                    "name": attachment_name,
+                    "item_count": len(attachment_values),
+                    "sizes_bytes": [len(value) for value in attachment_values if isinstance(value, bytes)],
+                })
         except Exception:
             attachment_names = []
+            attachment_details = []
             result["notes"].append(
                 "PDF attachment names could not be read."
             )
@@ -231,8 +284,10 @@ class DocumentPlugin(BasePlugin):
         try:
             fields = reader.get_fields() or {}
             form_field_count = len(fields)
+            form_field_names = sorted(str(name) for name in fields.keys())
         except Exception:
             form_field_count = 0
+            form_field_names = []
             result["notes"].append(
                 "PDF form fields could not be inspected."
             )
@@ -252,11 +307,17 @@ class DocumentPlugin(BasePlugin):
         result["document"].update(
             {
                 "pages_with_text": pages_with_text,
+                "page_summaries": page_summaries,
                 "extracted_text_character_count": total_text_characters,
                 "annotation_count": annotation_count,
                 "text_annotation_count": text_annotation_count,
                 "form_field_count": form_field_count,
+                "form_field_names": form_field_names,
                 "attachment_names": attachment_names,
+                "attachment_details": attachment_details,
+                "annotation_types": annotation_types,
+                "annotation_details": annotation_details,
+                "text_analysis": analyze_text_content("\n".join(extracted_text_parts)),
                 "xmp_metadata_present": xmp_metadata_present,
                 "open_action_present": open_action_present,
             }
@@ -444,20 +505,47 @@ class DocumentPlugin(BasePlugin):
                     "delText",
                 )
 
-            table_count = len(
-                document_xml.findall(".//" + WORD_NS + "tbl")
-            )
+            table_count = len(document_xml.findall(".//" + WORD_NS + "tbl"))
+            hyperlink_count = len(document_xml.findall(".//" + WORD_NS + "hyperlink"))
+            bookmark_start_count = len(document_xml.findall(".//" + WORD_NS + "bookmarkStart"))
+            simple_field_count = len(document_xml.findall(".//" + WORD_NS + "fldSimple"))
+            section_count = len(document_xml.findall(".//" + WORD_NS + "sectPr"))
 
             comments_count = 0
+            comment_details: list[dict[str, Any]] = []
 
             if "word/comments.xml" in archive.namelist():
-                comments_root = ET.fromstring(
-                    archive.read("word/comments.xml")
-                )
+                comments_root = ET.fromstring(archive.read("word/comments.xml"))
+                comment_nodes = comments_root.findall(WORD_NS + "comment")
+                comments_count = len(comment_nodes)
+                for comment in comment_nodes[:500]:
+                    comment_details.append({
+                        "id": comment.attrib.get(WORD_NS + "id", ""),
+                        "author": comment.attrib.get(WORD_NS + "author", ""),
+                        "date": comment.attrib.get(WORD_NS + "date", ""),
+                        "text": "".join(node.text or "" for node in comment.iter(WORD_NS + "t"))[:2_000],
+                    })
 
-                comments_count = len(
-                    comments_root.findall(WORD_NS + "comment")
-                )
+            font_counts: dict[str, int] = {}
+            font_size_counts: dict[str, int] = {}
+            bold_run_count = 0
+            italic_run_count = 0
+            underline_run_count = 0
+            for run in document_xml.findall(".//" + WORD_NS + "r"):
+                properties = run.find(WORD_NS + "rPr")
+                if properties is None:
+                    continue
+                fonts = properties.find(WORD_NS + "rFonts")
+                if fonts is not None:
+                    font_name = fonts.attrib.get(WORD_NS + "ascii") or fonts.attrib.get(WORD_NS + "hAnsi") or "(theme/default)"
+                    font_counts[font_name] = font_counts.get(font_name, 0) + 1
+                size = properties.find(WORD_NS + "sz")
+                if size is not None:
+                    size_value = size.attrib.get(WORD_NS + "val", "unknown")
+                    font_size_counts[size_value] = font_size_counts.get(size_value, 0) + 1
+                bold_run_count += int(self._is_xml_true(properties.find(WORD_NS + "b")))
+                italic_run_count += int(self._is_xml_true(properties.find(WORD_NS + "i")))
+                underline_run_count += int(self._is_xml_true(properties.find(WORD_NS + "u")))
 
             entry_names = [item.filename for item in entries]
 
@@ -466,6 +554,10 @@ class DocumentPlugin(BasePlugin):
                 for name in entry_names
                 if name.startswith("word/embeddings/")
             )
+            header_parts = sorted(name for name in entry_names if name.startswith("word/header") and name.endswith(".xml"))
+            footer_parts = sorted(name for name in entry_names if name.startswith("word/footer") and name.endswith(".xml"))
+            custom_xml_parts = sorted(name for name in entry_names if name.startswith("customXml/"))
+            note_parts = sorted(name for name in entry_names if name in {"word/footnotes.xml", "word/endnotes.xml"})
 
             image_count = sum(
                 1
@@ -554,7 +646,23 @@ class DocumentPlugin(BasePlugin):
                 "hidden_text_character_count": hidden_character_count,
                 "tracked_inserted_text_character_count": inserted_text_count,
                 "tracked_deleted_text_character_count": deleted_text_count,
+                "hyperlink_count": hyperlink_count,
+                "bookmark_start_count": bookmark_start_count,
+                "simple_field_count": simple_field_count,
+                "section_count": section_count,
+                "header_parts": header_parts,
+                "footer_parts": footer_parts,
+                "custom_xml_parts": custom_xml_parts,
+                "footnote_and_endnote_parts": note_parts,
                 "comment_count": comments_count,
+                "comments": comment_details,
+                "font_run_summary": {
+                    "font_name_run_counts": font_counts,
+                    "font_size_half_points_run_counts": font_size_counts,
+                    "bold_run_count": bold_run_count,
+                    "italic_run_count": italic_run_count,
+                    "underline_run_count": underline_run_count,
+                },
                 "embedded_object_names": embedded_objects,
                 "image_count": image_count,
                 "external_relationship_count": external_relationship_count,
@@ -573,20 +681,14 @@ class DocumentPlugin(BasePlugin):
         output_path: Path,
         password: str | None = None,
     ) -> Path:
-        if password is not None:
-            raise ValueError("Password protection is not implemented yet.")
-
-        if Path(carrier_path).suffix.lower() == ".txt":
+        suffix = Path(carrier_path).suffix.lower()
+        if suffix == ".txt":
             from ...core.text_payload import TextPayloadProcessor
-
-            return TextPayloadProcessor.embed(
-                carrier_path, payload_path, output_path
+            return embed_with_processor(
+                TextPayloadProcessor, carrier_path, payload_path, output_path, password
             )
-
-        from ...core.document_payload import DocumentPayloadProcessor
-
-        return DocumentPayloadProcessor.embed(
-            carrier_path, payload_path, output_path
+        return embed_with_processor(
+            DocumentPayloadProcessor, carrier_path, payload_path, output_path, password
         )
 
     def extract(
@@ -595,18 +697,12 @@ class DocumentPlugin(BasePlugin):
         output_dir: Path,
         password: str | None = None,
     ) -> Path:
-        if password is not None:
-            raise ValueError("Password protection is not implemented yet.")
-
-        if Path(carrier_path).suffix.lower() == ".txt":
+        suffix = Path(carrier_path).suffix.lower()
+        if suffix == ".txt":
             from ...core.text_payload import TextPayloadProcessor
-
-            return TextPayloadProcessor.extract(
-                carrier_path, output_dir
+            return extract_with_processor(
+                TextPayloadProcessor, carrier_path, output_dir, password
             )
-
-        from ...core.document_payload import DocumentPayloadProcessor
-
-        return DocumentPayloadProcessor.extract(
-            carrier_path, output_dir
+        return extract_with_processor(
+            DocumentPayloadProcessor, carrier_path, output_dir, password
         )

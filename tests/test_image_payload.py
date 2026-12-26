@@ -263,29 +263,20 @@ def test_image_plugin_embed_and_extract_methods(tmp_path):
     assert recovered.read_bytes() == payload.read_bytes()
 
 
-def test_password_argument_is_not_silently_ignored(tmp_path):
+def test_plugin_password_argument_encrypts_and_recovers_payload(tmp_path):
     carrier = tmp_path / "carrier.png"
     payload = tmp_path / "payload.txt"
     output = tmp_path / "embedded.png"
+    recovered_dir = tmp_path / "recovered"
 
-    Image.new(
-        "RGB",
-        (40, 40),
-        (1, 2, 3),
-    ).save(carrier)
+    Image.new("RGB", (128, 128), (20, 30, 40)).save(carrier)
+    payload.write_bytes(b"password protected plugin API")
 
-    payload.write_bytes(b"payload")
+    plugin = ImagePlugin()
+    plugin.embed(carrier, payload, output, password="a-long-test-password")
+    recovered = plugin.extract(output, recovered_dir, password="a-long-test-password")
 
-    with pytest.raises(
-        ValueError,
-        match="Password protection is not implemented",
-    ):
-        ImagePlugin().embed(
-            carrier,
-            payload,
-            output,
-            password="not-yet-supported",
-        )
+    assert recovered.read_bytes() == payload.read_bytes()
 
 
 def test_rejects_payload_larger_than_configured_limit(

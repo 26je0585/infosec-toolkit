@@ -66,7 +66,9 @@ def test_docx_package_header_is_accepted(tmp_path):
     create_docx_package(path)
     report = HeaderAnalyzer().analyze(path, "docx")
     assert report["header"]["signature_matches"] is True
-    assert report["appended_data"]["checked"] is False
+    assert report["appended_data"]["checked"] is True
+    assert report["appended_data"]["detected"] is False
+    assert report["appended_data"]["appended_bytes"] == 0
 
 
 def test_wrong_format_is_rejected(tmp_path):
