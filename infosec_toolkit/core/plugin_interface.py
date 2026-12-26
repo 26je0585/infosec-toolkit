@@ -62,4 +62,4 @@ class BasePlugin(ABC):
         output_dir: Path,
         password: str | None = None,
     ) -> Path:
-        """Extract a payload and return the recovered file path."""
+        """Extract a payload. Concrete plugins may expose extra options."""

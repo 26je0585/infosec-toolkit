@@ -48,21 +48,27 @@ class PluginManager:
                 )
                 continue
             for candidate in self._plugin_classes(module):
-                plugin = candidate()
-                formats = tuple(
-                    value.lower().lstrip(".")
-                    for value in plugin.supported_formats
-                )
-                if not formats or any(not value for value in formats):
-                    raise ValueError(f"Plugin {plugin.name!r} declares an empty format.")
-                for file_format in formats:
-                    if file_format in self.registry:
-                        other = self.registry[file_format]
+                try:
+                    plugin = candidate()
+                    formats = tuple(
+                        value.lower().lstrip(".")
+                        for value in plugin.supported_formats
+                    )
+                    if not formats or any(not value for value in formats):
+                        raise ValueError(f"Plugin {plugin.name!r} declares an empty format.")
+                    duplicates = [value for value in formats if value in self.registry]
+                    if duplicates:
+                        other = self.registry[duplicates[0]]
                         raise ValueError(
-                            f"Duplicate plugin for {file_format}: {other.name} and {plugin.name}."
+                            f"Duplicate plugin for {duplicates[0]}: {other.name} and {plugin.name}."
                         )
-                    self.registry[file_format] = plugin
-                self.plugins.append(plugin)
+                    for file_format in formats:
+                        self.registry[file_format] = plugin
+                    self.plugins.append(plugin)
+                except Exception as error:
+                    self.discovery_warnings.append(
+                        f"Plugin class {candidate.__name__!r} could not be registered: {type(error).__name__}: {error}"
+                    )
         return self.registry
 
     def detect_file(self, file_path: Path) -> tuple[BasePlugin, str]:
@@ -78,7 +84,13 @@ class PluginManager:
             raise ValueError("The supplied path is not a file.")
         matches: list[tuple[BasePlugin, str]] = []
         for plugin in self.get_plugins():
-            detected = plugin.detect_format(path)
+            try:
+                detected = plugin.detect_format(path)
+            except Exception as error:
+                self.discovery_warnings.append(
+                    f"{plugin.name} could not inspect {path.name}: {type(error).__name__}: {error}"
+                )
+                continue
             if detected is None:
                 continue
             normalized = detected.lower().lstrip(".")

@@ -1,81 +1,98 @@
 # Demonstration guide
 
-The examples below use the repository's sample carriers and the 98-byte payload in `samples/payloads/secret_message.txt`. Existing output files are never overwritten, so choose fresh output names or remove only the generated files from your previous demonstration.
+This guide uses the shipped sample carriers and payload. Run commands from the repository root after installing requirements. In Windows PowerShell, use `python` after activating `.venv`, or replace it with `\.venv\Scripts\python.exe`.
 
-## Install
-
-**Windows PowerShell**
+## 1. Show the interactive application
 
 ```powershell
-py -3 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
+python -m infosec_toolkit
 ```
 
-**Linux / WSL**
+Choose `4` to show the distinct analysis formats and payload carriers, then `5` to exit.
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
+## 2. Analyse a photo with a compact report
+
+```powershell
+python -m infosec_toolkit analyze samples/carriers/sample.png --no-exiftool
 ```
 
-## Analyse sample files
+The terminal shows file identity, dimensions, mode, transparency, estimated capacity and review points. It does not print raw histograms or channel arrays.
 
-```bash
-python -m infosec_toolkit analyze samples/carriers/sample.png --report reports/image.json --text-report reports/image.txt
-python -m infosec_toolkit analyze samples/carriers/sample.bmp --no-exiftool
-python -m infosec_toolkit analyze samples/carriers/sample.wav --report reports/audio.json
-python -m infosec_toolkit analyze samples/carriers/sample.pdf --report reports/pdf.json
-python -m infosec_toolkit analyze samples/carriers/sample.docx --report reports/docx.json
-python -m infosec_toolkit analyze samples/carriers/sample.txt --report reports/text.json
+Optional bit-plane and LSB visualisations:
+
+```powershell
+python -m infosec_toolkit analyze samples/carriers/sample.png --bit-planes outputs/png-bit-planes
+python -m infosec_toolkit analyze samples/carriers/sample.png --lsb-views outputs/png-lsb-views
 ```
 
-The WAV sample is a five-second, 8 kHz, mono, 16-bit PCM carrier. It has substantially more capacity than the previous short sample and is suitable for the small encrypted demonstration payload.
+## 3. Analyse audio and export a spectrogram
 
-Export the 24 RGB bit-plane images from a PNG/BMP carrier:
-
-```bash
-python -m infosec_toolkit analyze samples/carriers/sample.png --bit-planes outputs/bit-planes --no-exiftool
+```powershell
+python -m infosec_toolkit analyze samples/carriers/sample.wav --no-exiftool --spectrogram outputs/sample-spectrum.png
 ```
 
-Export an audio spectrogram:
+The report shows complete recording metadata and indicates whether the signal analysis used a bounded sample.
 
-```bash
-python -m infosec_toolkit analyze samples/carriers/sample.wav --spectrogram outputs/sample-spectrogram.png --no-exiftool
+## 4. Analyse a document or ZIP archive
+
+```powershell
+python -m infosec_toolkit analyze samples/carriers/sample.pdf --no-exiftool --report outputs/sample-pdf.json
+python -m infosec_toolkit analyze samples/carriers/sample.docx --no-exiftool
+python -m infosec_toolkit analyze samples/carriers/sample.zip --no-exiftool
 ```
 
-JPEG and ZIP are analysis-only. For example, pass a JPEG or ZIP file to `analyze`; payload embedding/extraction for those formats is not implemented.
+The JSON report contains the complete structured findings. Do not interpret a heuristic indicator as proof without reviewing the source context.
 
-## Embed without a password
+## 5. Analyse and browse video frames
 
-```bash
-python -m infosec_toolkit embed samples/carriers/sample.png samples/payloads/secret_message.txt --output outputs/plain.png
+The repository includes a short sample MKV with a video and audio stream:
+
+```powershell
+python -m infosec_toolkit analyze samples/carriers/sample.mkv --no-exiftool --video-frames outputs/video-frames
 ```
 
-The CLI prints a SHA-256 digest of the original payload. Expected terminal cues include `Embedding successful!`, the selected carrier plugin, and `Payload SHA-256: <64 hexadecimal characters>`.
+The same command accepts supported MP4/MOV/MKV/WebM/AVI source files.
 
-## Embed with a password
+The terminal shows resolution, frame rate, duration, codec, sampled-frame count and any review points. Up to 12 evenly spaced PNG previews are written to the selected directory.
 
-```bash
-python -m infosec_toolkit embed samples/carriers/sample.wav samples/payloads/secret_message.txt --output outputs/protected.wav --encrypt
+## 6. Embed, extract and verify a payload
+
+Plain PNG example:
+
+```powershell
+python -m infosec_toolkit embed samples/carriers/sample.png samples/payloads/secret_message.txt --output outputs/sample-embedded.png
+python -m infosec_toolkit extract outputs/sample-embedded.png --output-dir outputs/recovered-plain
 ```
 
-The terminal requests the password twice without displaying it. The WAV sample has enough capacity for the encrypted example. A password-protected PNG is also suitable for demonstration.
+Protected PNG example:
 
-## Extract and verify
-
-```bash
-python -m infosec_toolkit extract outputs/protected.wav --output-dir outputs/recovered
+```powershell
+python -m infosec_toolkit embed samples/carriers/sample.png samples/payloads/secret_message.txt --output outputs/sample-protected.png --encrypt
+python -m infosec_toolkit extract outputs/sample-protected.png --output-dir outputs/recovered-protected --require-encrypted
 ```
 
-The terminal requests the password, restores the original filename and prints the recovered file's SHA-256 digest. Expected terminal cues include `Extraction successful!` and `Recovered SHA-256: <64 hexadecimal characters>`. Compare this digest with the one printed during embedding; matching hashes prove the recovered bytes match the source payload.
+The terminal reports SHA-256 for the input and recovered file so the hashes can be compared. Existing output files are not overwritten.
 
-The toolkit refuses to overwrite an existing recovered file or report. Use a new output directory/name for repeat runs.
+## 7. Video round trip and re-encoding check
 
-## Regression tests
+```powershell
+python -m infosec_toolkit embed input-video.mp4 samples/payloads/secret_message.txt --output outputs/video-embedded.mkv --encrypt
+python -m infosec_toolkit extract outputs/video-embedded.mkv --output-dir outputs/video-recovered --require-encrypted
+```
 
-```bash
+To test a video after a separate re-encode:
+
+```powershell
+python -m infosec_toolkit verify-video outputs/video-embedded.mkv outputs/video-reencoded.mkv --report outputs/video-reencode-check.json
+```
+
+The re-encode check compares hashes from the supplied pair. Lossy encoding may destroy LSB data; failure is an expected outcome of this experiment.
+
+## 8. Run validation
+
+```powershell
 python -m compileall -q infosec_toolkit tests
 python -m pytest -q
 ```
+
+The authoritative current result and environment limitations are recorded in `docs/validation.md`.

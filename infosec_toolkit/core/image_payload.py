@@ -317,11 +317,15 @@ class ImagePayloadProcessor:
             if image_format == "png":
                 pnginfo = PngInfo()
                 for key, value in source.info.items():
+                    # tRNS is expanded into the RGBA pixel array by _load_pixels.
+                    # It must not be passed again when saving the converted image.
+                    if key == "transparency":
+                        continue
                     if isinstance(key, str) and isinstance(value, (str, int, float, bool)):
                         pnginfo.add_text(key, str(value))
                 if getattr(pnginfo, "chunks", None):
                     kwargs["pnginfo"] = pnginfo
-                for key in ("icc_profile", "exif", "dpi", "transparency", "gamma", "srgb", "chromaticity"):
+                for key in ("icc_profile", "exif", "dpi", "gamma", "srgb", "chromaticity"):
                     value = source.info.get(key)
                     if value is not None:
                         kwargs[key] = value

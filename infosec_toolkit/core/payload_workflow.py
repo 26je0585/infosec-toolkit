@@ -67,6 +67,7 @@ def extract_with_processor(
     password: str | None = None,
     *,
     keyed_image_placement: bool = False,
+    require_encrypted: bool = False,
 ) -> Path:
     """Extract through a plugin, then decrypt and restore the original file."""
     carrier_path = Path(carrier_path)
@@ -106,6 +107,9 @@ def extract_with_processor(
                 recovered["payload"],
                 output_dir,
             )
+
+        if require_encrypted:
+            raise ValueError("An encrypted payload was required, but this carrier contains an unencrypted payload.")
 
         # Preserve compatibility with existing, unencrypted version-1 packages.
         recovered = PayloadCodec.decode(

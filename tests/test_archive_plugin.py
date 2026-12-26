@@ -28,9 +28,19 @@ def test_archive_reports_appended_data_after_end_record(tmp_path):
     assert report["trailing_bytes_after_eocd"] == 2 * 1024 * 1024
 
 
-def test_archive_plugin_refuses_embedding_and_extraction(tmp_path):
+def test_archive_plugin_embeds_and_extracts_payload(tmp_path):
     plugin = ZipArchivePlugin()
-    with pytest.raises(NotImplementedError):
-        plugin.embed(tmp_path / "a.zip", tmp_path / "payload", tmp_path / "out.zip")
-    with pytest.raises(NotImplementedError):
-        plugin.extract(tmp_path / "a.zip", tmp_path / "out")
+    carrier = tmp_path / "carrier.zip"
+    payload = tmp_path / "notes.txt"
+    output = tmp_path / "embedded.zip"
+    payload.write_text("ZIP payload round trip", encoding="utf-8")
+    with zipfile.ZipFile(carrier, "w") as archive:
+        archive.writestr("readme.txt", "Original archive content")
+
+    plugin.embed(carrier, payload, output)
+    recovered = plugin.extract(output, tmp_path / "recovered")
+
+    assert recovered.read_bytes() == payload.read_bytes()
+    with zipfile.ZipFile(output) as archive:
+        assert "readme.txt" in archive.namelist()
+        assert ZipArchivePlugin and "_infosec/InfosecToolkitPayload.ifspayld" in archive.namelist()

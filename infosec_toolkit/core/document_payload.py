@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import zipfile
+import zlib
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +28,8 @@ class DocumentPayloadProcessor:
 
     MAX_DOCX_ENTRIES = 10_000
     MAX_DOCX_EXPANDED_SIZE = 250 * 1024 * 1024
-    MAX_DOCUMENT_CARRIER_SIZE = 100 * 1024 * 1024
+    MAX_DOCUMENT_CARRIER_SIZE = 256 * 1024 * 1024
+    MAX_DOCUMENT_PAYLOAD_SIZE = 128 * 1024 * 1024
 
     @staticmethod
     def _validate_paths(
@@ -45,8 +48,10 @@ class DocumentPayloadProcessor:
                 f"Payload file not found: {payload_path}"
             )
         if carrier_path.stat().st_size > DocumentPayloadProcessor.MAX_DOCUMENT_CARRIER_SIZE:
-            raise ValueError("Document carrier exceeds the 100 MB safety limit.")
-        PayloadCodec._validate_payload_size(payload_path.stat().st_size)
+            raise ValueError("Document carrier exceeds the 256 MB safety limit.")
+        PayloadCodec.validate_package_payload_size(payload_path.name, payload_path.stat().st_size)
+        if payload_path.stat().st_size > DocumentPayloadProcessor.MAX_DOCUMENT_PAYLOAD_SIZE:
+            raise ValueError("PDF/DOCX payload exceeds the 128 MB document payload limit.")
 
         if output_path.suffix.lower() != suffix:
             raise ValueError(
@@ -69,6 +74,8 @@ class DocumentPayloadProcessor:
     @staticmethod
     def _build_package(payload_path: Path) -> bytes:
         payload_size = payload_path.stat().st_size
+        if payload_size > DocumentPayloadProcessor.MAX_DOCUMENT_PAYLOAD_SIZE:
+            raise ValueError("PDF/DOCX payload exceeds the 128 MB document payload limit.")
 
         PayloadCodec.required_size(
             payload_path.name,
@@ -83,7 +90,7 @@ class DocumentPayloadProcessor:
     @staticmethod
     def _read_pdf(path: Path) -> PdfReader:
         if Path(path).stat().st_size > DocumentPayloadProcessor.MAX_DOCUMENT_CARRIER_SIZE:
-            raise ValueError("PDF carrier exceeds the 100 MB safety limit.")
+            raise ValueError("PDF carrier exceeds the 256 MB safety limit.")
         try:
             reader = PdfReader(
                 str(path),
@@ -107,24 +114,76 @@ class DocumentPayloadProcessor:
         return reader
 
     @staticmethod
+    def _bounded_embedded_stream(stream: Any, limit: int) -> bytes:
+        """Decode a PDF embedded-file stream without allowing unbounded expansion."""
+        raw = getattr(stream, "_data", None)
+        if not isinstance(raw, (bytes, bytearray)):
+            raise ValueError("PDF attachment raw stream is unavailable.")
+        raw = bytes(raw)
+        if len(raw) > 32 * 1024 * 1024:
+            raise ValueError("PDF attachment compressed stream exceeds the 32 MB safety limit.")
+        filter_value = stream.get("/Filter")
+        if filter_value is None:
+            decoded = raw
+        else:
+            filters = list(filter_value) if isinstance(filter_value, (list, tuple)) else [filter_value]
+            names = [str(value) for value in filters]
+            if len(names) != 1 or names[0] not in {"/FlateDecode", "/Fl"}:
+                raise ValueError("PDF attachment uses an unsupported compression filter.")
+            decompressor = zlib.decompressobj()
+            decoded = decompressor.decompress(raw, limit + 1)
+            if len(decoded) > limit or decompressor.unconsumed_tail:
+                raise ValueError("PDF attachment expands beyond the configured size limit.")
+            tail = decompressor.flush()
+            if len(decoded) + len(tail) > limit:
+                raise ValueError("PDF attachment expands beyond the configured size limit.")
+            decoded += tail
+        if len(decoded) > limit:
+            raise ValueError("PDF attachment expands beyond the configured size limit.")
+        return decoded
+
+    @staticmethod
     def _attachment_values(
         reader: PdfReader,
         name: str,
     ) -> list[bytes]:
+        """Read only the named attachment after checking declared stream sizes."""
         try:
-            attachments: Any = reader.attachments
-            values = attachments.get(name, [])
-
-            return (
-                list(values)
-                if isinstance(values, list)
-                else [values]
-            )
-
+            root = reader.trailer.get("/Root")
+            root = root.get_object() if hasattr(root, "get_object") else root
+            names = root.get("/Names") if root else None
+            names = names.get_object() if hasattr(names, "get_object") else names
+            embedded = names.get("/EmbeddedFiles") if names else None
+            embedded = embedded.get_object() if hasattr(embedded, "get_object") else embedded
+            name_array = embedded.get("/Names", []) if embedded else []
+            values: list[bytes] = []
+            for index in range(0, len(name_array), 2):
+                attachment_name = str(name_array[index])
+                if attachment_name != name:
+                    continue
+                spec = name_array[index + 1]
+                spec = spec.get_object() if hasattr(spec, "get_object") else spec
+                ef = spec.get("/EF", {})
+                ef = ef.get_object() if hasattr(ef, "get_object") else ef
+                stream_ref = ef.get("/UF") or ef.get("/F")
+                if stream_ref is None:
+                    continue
+                stream = stream_ref.get_object() if hasattr(stream_ref, "get_object") else stream_ref
+                params = stream.get("/Params")
+                params = params.get_object() if hasattr(params, "get_object") else params
+                declared_size = int(params.get("/Size", stream.get("/Length", 0))) if params else int(stream.get("/Length", 0))
+                if declared_size > DocumentPayloadProcessor.MAX_DOCUMENT_PAYLOAD_SIZE + 4096:
+                    raise ValueError("PDF payload attachment exceeds the 128 MB extraction limit.")
+                data = DocumentPayloadProcessor._bounded_embedded_stream(
+                    stream,
+                    DocumentPayloadProcessor.MAX_DOCUMENT_PAYLOAD_SIZE + 4096,
+                )
+                values.append(data)
+            return values
+        except ValueError:
+            raise
         except Exception as error:
-            raise ValueError(
-                f"Could not inspect PDF attachments: {error}"
-            ) from error
+            raise ValueError(f"Could not inspect PDF attachments safely: {type(error).__name__}: {error}") from error
 
     @classmethod
     def embed_pdf(
@@ -173,6 +232,9 @@ class DocumentPayloadProcessor:
 
             with exclusive_binary_file(output_path) as output_file:
                 writer.write(output_file)
+            if output_path.stat().st_size > cls.MAX_DOCUMENT_CARRIER_SIZE:
+                output_path.unlink(missing_ok=True)
+                raise ValueError("Embedded PDF would exceed the 256 MB extraction limit; use a smaller payload or carrier.")
 
         except Exception as error:
             raise ValueError(
@@ -323,15 +385,32 @@ class DocumentPayloadProcessor:
                         "DOCX already contains an Infosec Toolkit payload member."
                     )
 
+                content_types_namespace = "http://schemas.openxmlformats.org/package/2006/content-types"
+                ET.register_namespace("", content_types_namespace)
+                content_types_root = ET.fromstring(source.read("[Content_Types].xml"))
+                if not any(
+                    element.tag.endswith("Default")
+                    and element.attrib.get("Extension", "").lower() == "ifspayld"
+                    for element in content_types_root
+                ):
+                    ET.SubElement(
+                        content_types_root,
+                        f"{{{content_types_namespace}}}Default",
+                        {"Extension": "ifspayld", "ContentType": "application/octet-stream"},
+                    )
+                content_types_bytes = ET.tostring(
+                    content_types_root, encoding="utf-8", xml_declaration=True
+                )
+
                 with exclusive_binary_file(output_path) as output_file:
                     with zipfile.ZipFile(output_file, "w") as destination:
                         destination.comment = source.comment
 
                         for info in entries:
-                            destination.writestr(
-                                info,
-                                source.read(info.filename),
-                            )
+                            if info.filename == "[Content_Types].xml":
+                                destination.writestr(info, content_types_bytes)
+                            else:
+                                destination.writestr(info, source.read(info.filename))
 
                         destination.writestr(
                             cls.DOCX_MEMBER_NAME,
@@ -347,6 +426,9 @@ class DocumentPayloadProcessor:
                 f"Could not embed payload in DOCX: {error}"
             ) from error
 
+        if output_path.stat().st_size > cls.MAX_DOCUMENT_CARRIER_SIZE:
+            output_path.unlink(missing_ok=True)
+            raise ValueError("Embedded DOCX would exceed the 256 MB extraction limit; use a smaller payload or carrier.")
         return output_path
 
     @classmethod

@@ -71,7 +71,7 @@ def test_detect_wav(tmp_path):
     assert FileDetector().detect(path) == "wav"
 
 
-def test_reject_non_wav_riff_file(tmp_path):
+def test_detect_avi_riff_file_as_video(tmp_path):
     path = tmp_path / "test.avi"
     path.write_bytes(
         b"RIFF"
@@ -79,8 +79,7 @@ def test_reject_non_wav_riff_file(tmp_path):
         + b"AVI "
     )
 
-    with pytest.raises(ValueError):
-        FileDetector().detect(path)
+    assert FileDetector().detect(path) == "avi"
 
 
 def test_detect_pdf(tmp_path):

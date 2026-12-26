@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from inspect import signature, Parameter
 
 from .plugin_manager import PluginManager
 
@@ -8,28 +9,25 @@ from .plugin_manager import PluginManager
 class PayloadProcessor:
     """Dispatch payload operations through dynamically discovered plugins."""
 
+    last_discovery_warnings: list[str] = []
+
     @classmethod
     def _get_plugin(cls, carrier_path: Path):
         carrier_path = Path(carrier_path)
         manager = PluginManager()
         manager.discover_plugins()
-        plugin, detected_format = manager.detect_file(carrier_path)
-        expected_suffixes = {"jpeg": {".jpg", ".jpeg"}}.get(
-            detected_format, {f".{detected_format}"}
-        )
-        if carrier_path.suffix.lower() not in expected_suffixes:
-            preferred = " or ".join(sorted(expected_suffixes))
-            raise ValueError(
-                f"Carrier contents are identified as {detected_format.upper()}, "
-                f"but the filename extension is {carrier_path.suffix or '(none)'}. "
-                f"Use {preferred}."
-            )
+        cls.last_discovery_warnings = list(manager.discovery_warnings)
+        try:
+            plugin, _detected_format = manager.detect_file(carrier_path)
+        finally:
+            cls.last_discovery_warnings = list(manager.discovery_warnings)
         return plugin
 
     @classmethod
     def supported_formats(cls) -> tuple[str, ...]:
         manager = PluginManager()
         manager.discover_plugins()
+        cls.last_discovery_warnings = list(manager.discovery_warnings)
         return manager.get_supported_payload_formats()
 
     @classmethod
@@ -54,10 +52,20 @@ class PayloadProcessor:
         carrier_path: Path,
         output_dir: Path,
         password: str | None = None,
+        require_encrypted: bool = False,
     ) -> Path:
         plugin = cls._get_plugin(Path(carrier_path))
-        return plugin.extract(
-            Path(carrier_path),
-            Path(output_dir),
-            password=password,
+        extract_method = plugin.extract
+        parameters = signature(extract_method).parameters
+        supports_encryption_policy = (
+            "require_encrypted" in parameters
+            or any(item.kind is Parameter.VAR_KEYWORD for item in parameters.values())
         )
+        if require_encrypted and not supports_encryption_policy:
+            raise ValueError(
+                f"Plugin {plugin.name} does not support enforcing encrypted payloads."
+            )
+        kwargs = {"password": password}
+        if supports_encryption_policy:
+            kwargs["require_encrypted"] = require_encrypted
+        return extract_method(Path(carrier_path), Path(output_dir), **kwargs)

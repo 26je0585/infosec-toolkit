@@ -1,293 +1,229 @@
 # Multi-Format Steganography and Digital Forensics Toolkit
 
-A Python command-line toolkit for identifying and analysing multiple media/document formats and embedding or extracting payloads in six carrier formats. A dynamic plugin manager discovers analysis/operation modules at runtime; shared low-level payload processors and format-aware helpers remain in `core/`.
+A Python command-line application for content-based media identification, forensic triage, steganography, and payload recovery. A dynamic plugin manager discovers format plugins at runtime. The terminal presents a compact human-readable summary by default; full technical findings remain available as JSON and optional exports.
 
-The project has two main use cases:
+> **Interpretation:** This toolkit reports forensic indicators, not verdicts. A marker, unusual statistic, hidden character, appended byte range, or signal anomaly is a lead for human review—not proof of concealment, tampering, or malicious activity.
 
-1. **Digital forensic analysis** — identify a file from its content, inspect metadata and structure, calculate format-specific statistics, and produce detailed reports.
-2. **Steganography** — embed a payload in a carrier and recover the original file, optionally using password-based authenticated encryption.
+## What it does
 
-> Analysis results are forensic indicators, not automatic proof of hidden data, tampering or malicious activity. Review findings in context.
+### Content-based identification and plugins
 
----
+- Identifies files from signatures and structural checks instead of trusting file extensions alone.
+- Dynamically discovers plugins below `infosec_toolkit/plugins/` through a common interface (`supported_formats`, `detect_format`, `analyze`, `embed`, `extract`).
+- Routes payload operations through plugins; no per-format dispatch table is required in the payload processor.
+- Separates analysis formats from payload-capable carrier formats. JPEG is analysis-only. ZIP and supported video formats provide analysis and payload operations.
+- Records and displays plugin import, registration, and file-detection warnings.
 
-## Features
+### Supported analysis formats
 
-### Automatic identification and plugin architecture
-
-- Detect supported formats from file contents rather than relying only on filename extensions.
-- Discover plugin modules at runtime.
-- Use a common plugin contract for `supported_formats`, `detect_format`, `analyze`, `embed` and `extract`.
-- Route payload operations through discovered plugins, without a format-specific dispatcher in the core.
-- Add a new binary format by adding a plugin package and its tests; the plugin supplies its own content detector and operations. Text-like formats need a detection-priority choice so a specific parser wins over the generic TXT fallback.
-- Payload embedding/extraction also checks that the carrier filename extension matches the detected format (`.jpg` and `.jpeg` are accepted aliases). Analysis is content-based and does not require a matching extension.
-
-### Forensic analysis
-
-| Format | Analysis provided |
-|---|---|
-| PNG | Dimensions, mode, metadata, RGB/RGBA statistics, 256-bin histograms, entropy, bit planes, LSB statistics, colour counts, channel correlation, chunk listing, CRC checks and trailing-data checks. |
-| BMP | Dimensions, mode, metadata, channel statistics, histograms, bit planes, LSB statistics, colour analysis, DIB/file-header fields, pixel offset, row stride and declared-size checks. |
-| WAV | RIFF chunk listing, LIST/INFO and Broadcast-WAV metadata, PCM properties, sample rate, channels, duration, amplitude statistics, RMS/peak, clipping indicators, zero crossings, FFT dominant frequency, spectral centroid/rolloff, frequency-band energy, spectral flatness, LSB distribution and bounded LSB stream scanning, windowed noise-floor/phase indicators, autocorrelation echo/repetition candidates and channel relationships. |
-| TXT | Encoding, character/word/line counts, zero-width characters, unusual whitespace, bidi controls, control characters, mixed-script tokens and an expanded set of common confusable lookalikes. |
-| PDF | Encryption state, metadata, page summaries, extractable text statistics, invisible/tiny text rendering indicators, annotations and comments, form fields, embedded attachment names/sizes/digests/header signatures, JavaScript indicators, XMP presence, open-action and revision indicators. |
-| DOCX | Metadata, paragraphs/tables, hidden runs in body/headers/footers, white/tiny text formatting, tracked insertions/deletions, comments, font and style counts, hyperlinks, bookmarks, embedded objects, images, custom XML, unreferenced ZIP members and external relationships. |
-| JPEG | Analysis only: marker/segment structure and trailing bytes. Payload embedding/extraction is intentionally refused. |
-| ZIP | Analysis only: member names, sizes, CRCs, compression methods, duplicate names, suspicious paths, symlinks, timestamps, high compression ratios, CRC testing and appended bytes. Members are not extracted or executed. |
-
-Common analysis also includes:
-
-- Raw header bytes and an ASCII preview.
-- A bounded embedded-signature scan for common file/container signatures, including DOCX content.
-- Optional export of 24 RGB bit-plane images and WAV spectrograms.
-- Bounded LSB-stream searches for printable strings and common signatures in image/audio carriers.
-- PNG IEND, BMP/WAV declared size, PDF EOF and DOCX ZIP end-record checks for appended bytes.
-- Optional ExifTool metadata inspection when ExifTool is installed and available on `PATH`.
-- JSON export containing the complete structured findings.
-- Human-readable terminal and text reports with grouped sections and plain-language labels.
-
-### Embedding and extraction
-
-| Carrier | Method | Notes |
+| Format | Analysis highlights | Payload operations |
 |---|---|---|
-| PNG | RGB channel LSB | One bit per eligible RGB channel; alpha is not used. |
-| BMP | RGB channel LSB | One bit per eligible RGB channel. |
-| WAV | Integer PCM sample LSB | Supports 8-, 16-, 24- and 32-bit integer PCM. |
-| TXT | Zero-width Unicode encoding | UTF-8 and BOM-marked UTF-16; detectable by Unicode inspection. |
-| PDF | Embedded-file attachment | Attachment-based; not pixel/sample LSB. |
-| DOCX | Additional ZIP package entry | The visible document body is retained; document editors may remove unknown package entries when re-saving. |
+| PNG | Dimensions, colour mode, transparency, metadata, pixel/channel statistics, histograms, entropy, RGB bit planes, interleaved/bit-order LSB scans, PNG chunks/CRCs and appended data | Embed and extract |
+| BMP | Dimensions, DIB/file-header fields, row stride, pixel offset, colour/channel statistics, bit planes, LSB scans and trailing data | Embed and extract |
+| JPEG | Marker and segment structure, EXIF/metadata, bounded LSB/signature indicators and data after EOI | Analysis only |
+| WAV | RIFF chunks, LIST/INFO and Broadcast-WAV metadata, PCM properties, amplitude/RMS/peak/clipping, FFT, spectral centroid/rolloff, band energy, spectrogram, echo/repetition, phase/noise indicators, per-channel and interleaved LSB scans | Embed and extract |
+| TXT/MD/CSV/JSON | Encoding, character/word/line counts, zero-width characters, bidi controls, homoglyph/confusable characters, mixed scripts, unusual whitespace, ESC and other control characters | Embed and extract using zero-width Unicode markers |
+| PDF | Metadata, pages, text statistics, white/invisible/tiny/off-page text indicators, annotations/comments, forms, attachments, bounded attachment inspection, JavaScript/open-action and revision indicators | Embed and extract using a file attachment |
+| DOCX | Metadata, body/header/footer/notes/comments, hidden and white/tiny text, Unicode tricks, tracked changes, fonts/styles, hyperlinks, bookmarks, embedded objects, relationships and package structure | Embed and extract using a typed custom package part |
+| ZIP | Member listing, CRC checks, encrypted-member reporting, duplicate/suspicious names, timestamps, compression ratios, symlinks, nested archives, prefix/gap/trailing byte ranges and central/local-header checks | Embed and extract using a dedicated archive member |
+| MP4/MOV/MKV/WebM/AVI | Codec/container metadata, dimensions, duration/frame rate, sampled frame statistics, frame-LSB scans, audio-stream indicators and container structure | Embed and extract using lossless FFV1 Matroska output |
 
-The shared payload workflow handles optional encryption and restores the original filename when extracting. It writes a new carrier and does not intentionally overwrite the original carrier or payload.
+### Image inspection exports
 
-### Password protection
+- `--bit-planes DIR` exports eight bit planes for each RGB channel. Add `--include-alpha-plane` to include alpha when present.
+- `--lsb-views DIR` exports RGB/BGR (and optional RGBA/BGRA) LSB visualisations, packed candidate streams in MSB-first/LSB-first order, and channel-XOR comparison views.
+- Image analysis scans bounded samples across source bit planes 0–7, RGB/BGR order, row/column traversal, and both packed bit orders. These are candidate searches, not a guarantee that every possible steganographic algorithm is detected.
 
-When enabled, the payload package is protected using:
+### Audio and video inspection
 
-- **Argon2id** for password-based derivation of a 256-bit encryption key.
-- **AES-256-GCM** for encryption and authenticated integrity checking.
-- A fresh random 16-byte salt and 12-byte nonce per encryption.
-- Version and Argon2id parameter fields in the encrypted envelope.
-- Version-2 HKDF key separation: distinct AES-GCM and image-position subkeys are derived from the Argon2id master key.
-- HMAC-SHA256 Feistel permutation for reproducible pseudorandom encrypted-body placement in PNG/BMP carriers; legacy version-1 encrypted carriers remain readable.
+- WAV analysis reads a bounded sample (up to 100,000 frames and eight channels by default) while still reporting the complete file duration and format metadata. Reports clearly state when analysis was bounded.
+- `--spectrogram path.png` exports a WAV spectrogram through the audio plugin.
+- Video analysis samples frames at evenly spaced positions and checks video/audio/container indicators under configured file, frame, pixel and audio limits.
+- `--video-frames DIR` exports up to 12 evenly spaced PNG frame previews for human browsing.
+- Lossless video embedding writes `.mkv` using FFV1; `verify-video` compares recovery before and after a supplied re-encode. LSB data is normally fragile under lossy video compression.
 
-The password is requested through hidden terminal input and is not stored in the carrier. A wrong password or modified encrypted payload is rejected. The recovered file is written as a normal file; it does not require the toolkit password again unless the original payload itself was independently password-protected.
+### Compact terminal reports
 
-Legacy unencrypted version-1 payload packages remain extractable. CRC32 remains a legacy accidental-corruption check; it is not encryption or cryptographic authentication.
+Normal analysis prints a short report with:
 
----
+1. File identity and a small set of relevant format facts.
+2. A concise review-point list (indicators, warnings and analysis limits).
+3. A reminder that indicators require human interpretation.
+
+It does **not** print full histograms, raw sample arrays, page text, or large per-frame structures. Save `--report report.json` for every structured finding, `--text-report report.txt` for a readable file, or use `--full-report` for a verbose terminal view.
+
+## Payload formats and protection
+
+| Carrier | Method | Important limits/notes |
+|---|---|---|
+| PNG/BMP | RGB LSB; alpha is not modified | Capacity is calculated before writing. Supported PNG transparency is converted to RGBA while preserving alpha; unsupported lossy source modes/frames are rejected or warned rather than silently changed. |
+| WAV | One LSB per integer PCM sample | Supports 8/16/24/32-bit PCM; rejects unsupported encodings and insufficient capacity. |
+| TXT-family | Zero-width Unicode package markers | 2 MiB payload limit and 64 MiB encoded-carrier limit; detectable by Unicode-aware inspection. |
+| PDF/DOCX | Embedded attachment/custom package part | Payload bytes are stored without recompression where required for reliable recovery; document and attachment processing are bounded. |
+| ZIP | Dedicated stored member | Archive input/expanded-size/entry counts are bounded. Encrypted ZIP members are reported and skipped during CRC inspection. |
+| Video | Frame LSB; lossless FFV1 output | 16 MiB payload limit; output is Matroska `.mkv`. Input video, frame count, pixels per frame and audio scan have explicit limits. |
+
+The common payload workflow supports optional password protection:
+
+- Argon2id derives key material from the password and a fresh random salt.
+- AES-256-GCM encrypts and authenticates the payload envelope.
+- The 16-byte salt, 12-byte nonce, version and KDF parameters are stored and authenticated.
+- Version 2 derives separate encryption and position-selection keys with HKDF-SHA256.
+- HMAC-SHA256-based keyed permutations provide reproducible pseudorandom placement; extraction must reproduce the same positions.
+- Legacy version-1 encrypted envelopes remain readable.
+- Unsafe names are rejected and output files are created exclusively (no overwrite).
+- `extract --require-encrypted` refuses plaintext packages rather than silently accepting a carrier that has been swapped for an unprotected one.
+
+CRC32 is retained in the legacy unencrypted package to detect accidental corruption. It is not a cryptographic authenticator; AES-GCM provides authenticated integrity for protected payloads.
+
+## Installation
+
+Python 3.10 or newer is required. FFmpeg is supplied by `imageio-ffmpeg` for the optional video plugin. ExifTool is optional for extra metadata fields.
+
+### Windows PowerShell
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m infosec_toolkit --help
+```
+
+Run with the virtual-environment interpreter directly. This avoids shell activation-policy issues.
+
+### Linux / WSL
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+python -m infosec_toolkit --help
+```
+
+Editable install (optional):
+
+```bash
+python -m pip install -e .
+infosec-toolkit --help
+```
+
+## CLI quick start
+
+### Analyse a photo, audio file, document or archive
+
+```powershell
+python -m infosec_toolkit analyze samples/carriers/sample.png --no-exiftool
+python -m infosec_toolkit analyze samples/carriers/sample.wav --no-exiftool
+python -m infosec_toolkit analyze samples/carriers/sample.pdf --no-exiftool
+python -m infosec_toolkit analyze samples/carriers/sample.docx --no-exiftool
+python -m infosec_toolkit analyze samples/carriers/sample.zip --no-exiftool
+python -m infosec_toolkit analyze samples/carriers/sample.mkv --no-exiftool --video-frames outputs/sample-video-frames
+```
+
+A file can also be analysed using the original shorthand:
+
+```powershell
+python -m infosec_toolkit samples/carriers/sample.png
+```
+
+### Export deeper image/audio/video views
+
+```powershell
+python -m infosec_toolkit analyze photo.png --bit-planes outputs/bit-planes --include-alpha-plane
+python -m infosec_toolkit analyze photo.png --lsb-views outputs/lsb-views --include-alpha-plane
+python -m infosec_toolkit analyze recording.wav --spectrogram outputs/recording-spectrum.png
+python -m infosec_toolkit analyze samples/carriers/sample.mkv --video-frames outputs/video-frames
+```
+
+### Save complete findings
+
+```powershell
+python -m infosec_toolkit analyze photo.png --report reports/photo.json --text-report reports/photo.txt
+python -m infosec_toolkit analyze photo.png --full-report
+```
+
+### Embed and extract
+
+```powershell
+python -m infosec_toolkit embed samples/carriers/sample.png samples/payloads/secret_message.txt --output outputs/embedded.png
+python -m infosec_toolkit embed samples/carriers/sample.png samples/payloads/secret_message.txt --output outputs/embedded-protected.png --encrypt
+python -m infosec_toolkit extract outputs/embedded-protected.png --output-dir outputs/recovered --require-encrypted
+```
+
+The password is requested through hidden terminal input. Use a new output path; existing files are not overwritten.
+
+### Compare video after re-encoding
+
+```powershell
+python -m infosec_toolkit embed input.mp4 payload.txt --output outputs/embedded-lossless.mkv --encrypt
+python -m infosec_toolkit verify-video outputs/embedded-lossless.mkv reencoded.mkv --report reports/video-reencode-check.json
+```
+
+A protected original prompts for its password. The comparison reports whether the recovered payload hash survived the supplied re-encode; it does not imply all codecs or settings behave alike.
+
+### Interactive menu
+
+```powershell
+python -m infosec_toolkit
+```
+
+The menu separates analysis formats from formats that support payload embedding/extraction.
 
 ## Project structure
 
 ```text
 infosec-toolkit/
-│
 ├── README.md
 ├── pyproject.toml
 ├── requirements.txt
 ├── .gitignore
-│
+├── scripts/
+│   └── remove-committed-local-venv.ps1
 ├── infosec_toolkit/
-│   ├── __init__.py
-│   ├── __main__.py
 │   ├── cli.py
-│   ├── payload_cli.py          # compatibility entry point
-│   ├── core/
-│   │   ├── file_detector.py
-│   │   ├── plugin_interface.py
-│   │   ├── plugin_manager.py
-│   │   ├── payload_processor.py
-│   │   ├── payload_workflow.py
-│   │   ├── payload_codec.py
-│   │   ├── payload_crypto.py
-│   │   ├── image_payload.py
-│   │   ├── audio_payload.py
-│   │   ├── document_payload.py
-│   │   ├── text_payload.py
-│   │   ├── image_capacity.py
-│   │   ├── audio_forensics.py
-│   │   ├── header_analyzer.py
-│   │   ├── signature_scanner.py
-│   │   ├── safe_io.py
-│   │   ├── exiftool_analyzer.py
-│   │   └── reporting.py
+│   ├── payload_cli.py
+│   ├── core/                 # Detection, codecs, crypto, safety, reporting
 │   └── plugins/
 │       ├── image/
 │       ├── audio/
 │       ├── document/
-│       └── archive/             # read-only ZIP analysis
-│
+│       ├── archive/
+│       └── video/
 ├── tests/
 ├── samples/
 │   ├── carriers/
 │   └── payloads/
-│
 └── docs/
     ├── architecture.md
     ├── algorithms.md
-    └── demonstration.md
+    ├── demonstration.md
+    └── validation.md
 ```
 
-See [docs/architecture.md](docs/architecture.md) for the plugin extension process, [docs/algorithms.md](docs/algorithms.md) for implementation details, [docs/demonstration.md](docs/demonstration.md) for sample workflows and [docs/validation.md](docs/validation.md) for the validation record.
+## Safety and known limits
 
----
+- This is a forensic triage and academic steganography toolkit, not a malware scanner or proof of authorship/tampering.
+- The image LSB/signature scan, audio indicators and video frame scan are bounded. Unknown or novel embedding algorithms may not be detected.
+- PDF text inspection is not OCR. Image-only pages can have no extractable text.
+- Encrypted PDF content is not decrypted by analysis. Attachment inspection is size-bounded and unsupported compressed streams are reported rather than expanded without limit.
+- ZIP and DOCX are inspected without extracting untrusted members to arbitrary file paths. Nested archive recursion has depth and byte budgets.
+- Video analysis samples frames and at most a bounded audio segment. Video payloads use lossless FFV1 output; lossy re-encoding may destroy them.
+- WAV analysis uses bounded frame/channel samples and reports when sampling is truncated.
+- ExifTool is optional. Install it separately and put `exiftool` on `PATH` to enable the live external metadata check.
+- Microsoft Word itself is not bundled. DOCX output is also checked with standard package readers; perform one final open/save check in Word on the target Windows environment before submission.
 
-## Installation
+## Git hygiene after earlier local-environment export
 
-Requirements: Python 3.10 or newer and Git. Linux, WSL and Windows are supported; commands below are provided for both shells.
-
-**Windows PowerShell**
+The repository ignore rules exclude the accidental root `~/` export and virtual environments. On a working clone that still has the previously committed environment, run this once before committing:
 
 ```powershell
-git clone https://github.com/26je0585/infosec-toolkit.git
-cd infosec-toolkit
-py -3 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
+.\scripts\remove-committed-local-venv.ps1
+git ls-files -- '~/**'
 ```
 
-If PowerShell blocks activation, use the environment's Python directly for commands:
+The second command should print nothing. The files are removed from the current Git index/commit, but are still present in older Git history unless history is separately rewritten. History rewriting changes commit IDs and requires a coordinated force-push; do not do it without checking collaborators and backups.
 
-```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m infosec_toolkit --help
-```
+## Validation
 
-**Linux / WSL**
-
-```bash
-git clone https://github.com/26je0585/infosec-toolkit.git
-cd infosec-toolkit
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
-```
-
-For an editable install with the `infosec-toolkit` command:
-
-```bash
-python -m pip install -e .
-```
-
-ExifTool is optional. If installed and available on `PATH`, the analysis CLI includes its metadata output. If it is not installed, the report records that it was unavailable.
-
----
-
-## CLI usage
-
-### Interactive menu
-
-```bash
-python -m infosec_toolkit
-```
-
-Or, after the editable install:
-
-```bash
-infosec-toolkit
-```
-
-The menu offers file analysis, payload embedding, payload extraction and a supported-format list.
-
-### Analyse a file
-
-```bash
-python -m infosec_toolkit analyze samples/carriers/sample.png
-```
-
-Save both the complete JSON report and a readable text report:
-
-```bash
-python -m infosec_toolkit analyze samples/carriers/sample.png \
-  --report reports/image-analysis.json \
-  --text-report reports/image-analysis.txt
-```
-
-Skip optional ExifTool execution:
-
-```bash
-python -m infosec_toolkit analyze samples/carriers/sample.wav --no-exiftool
-```
-
-The original shorthand remains supported:
-
-```bash
-python -m infosec_toolkit samples/carriers/sample.pdf
-```
-
-### Embed without a password
-
-```bash
-python -m infosec_toolkit embed \
-  samples/carriers/sample.png \
-  samples/payloads/secret_message.txt \
-  --output outputs/plain.png
-```
-
-### Embed with password protection
-
-```bash
-python -m infosec_toolkit embed \
-  samples/carriers/sample.png \
-  samples/payloads/secret_message.txt \
-  --output outputs/protected.png \
-  --encrypt
-```
-
-The CLI asks for a password and confirmation without echoing the characters typed.
-
-### Extract a payload
-
-```bash
-python -m infosec_toolkit extract outputs/protected.png \
-  --output-dir outputs/recovered
-```
-
-The CLI identifies an encrypted package and asks for the password. The recovered file is written under its original filename.
-
-### Supported formats
-
-```bash
-python -m infosec_toolkit --help
-python -m infosec_toolkit embed --help
-python -m infosec_toolkit extract --help
-```
-
-`python -m infosec_toolkit.payload_cli` remains as a backward-compatible payload-only entry point; new use should prefer the unified CLI.
-
----
-
-## Testing
-
-Run the full suite:
-
-```bash
-python -m compileall -q infosec_toolkit tests
-python -m pytest -q
-```
-
-The test suite covers file identification, dynamic plugin discovery and priority, forensic analysis, payload codecs, all six carrier workflows, password protection, wrong-password rejection, ciphertext modification, image capacity, legacy encryption compatibility, ZIP/JPEG analysis, output-file safety and report handling.
-
----
-
-## Important limitations and interpretation
-
-- The supported payload carriers are PNG, BMP, WAV, TXT, PDF and DOCX. JPEG and generic ZIP are analysis-only plugins; they do not embed or extract payloads. The interactive format list shows only payload-capable formats. Video processing is not implemented.
-- WAV payload operations support uncompressed integer PCM only. IEEE float and extensible WAV are not supported.
-- TXT payload operations use visible-to-forensic-tools zero-width markers; this is not an undetectable method. The text payload processor has a 2 MiB payload limit.
-- PDF payloads are stored as attachments and DOCX payloads as extra ZIP entries. These methods are discoverable by container inspection.
-- PDF text extraction is not OCR. Image-only pages may contain no extractable text. Encrypted PDFs are identified, but their contents are not analysed without a PDF password. Embedded attachment inspection is size-bounded and reports names, sizes, digests and leading signatures; it does not execute or extract attachments.
-- Image exact-colour counting is skipped above a configured pixel threshold to control memory use. RGB correlation is sampled for large images.
-- Some spectral and correlation measurements are descriptive indicators. Periodic music, speech and normal recording conditions can produce unusual LSB, autocorrelation or spectral values.
-- Appended-data checks are format-aware indicators. They do not replace a full parser, malware scanner or specialist forensic suite.
-- Encryption protects payload contents; it does not guarantee that an observer cannot detect the presence of embedded data.
-- Losing the encryption password means the encrypted payload cannot be recovered.
-
-Video steganography and archive/container forensics remain stretch goals, not part of the current core scope.
-
----
-
-## Repository
-
-https://github.com/26je0585/infosec-toolkit
+See [docs/validation.md](docs/validation.md) for exact test results, platform notes, external-tool limitations and remaining manual checks. See [docs/architecture.md](docs/architecture.md), [docs/algorithms.md](docs/algorithms.md) and [docs/demonstration.md](docs/demonstration.md) for implementation details and repeatable sample workflows.

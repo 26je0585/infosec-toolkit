@@ -21,7 +21,11 @@ class TextPayloadProcessor:
     END = "\u2064\u2063\u2064\u2063\u2064\u2063"
 
     MAX_TEXT_PAYLOAD_SIZE = 2 * 1024 * 1024
-    MAX_TEXT_CARRIER_SIZE = 32 * 1024 * 1024
+    # The on-disk representation expands each byte to eight zero-width code points.
+    # Keep the read limit above the worst-case UTF-8 representation so every
+    # successfully embedded carrier remains extractable.
+    MAX_TEXT_CARRIER_SIZE = 64 * 1024 * 1024
+    SUPPORTED_TEXT_SUFFIXES = {".txt", ".md", ".csv", ".json"}
 
     @staticmethod
     def _decode_carrier(data: bytes) -> tuple[str, str]:
@@ -89,15 +93,10 @@ class TextPayloadProcessor:
                 f"Payload file not found: {payload_path}"
             )
 
-        if carrier_path.suffix.lower() != ".txt":
-            raise ValueError(
-                "Text payload processing requires a .txt carrier."
-            )
-
-        if output_path.suffix.lower() != ".txt":
-            raise ValueError(
-                "Output filename must use the .txt extension."
-            )
+        # Format is selected from file content. Preserve a renamed carrier's
+        # extension instead of rejecting an otherwise valid text file.
+        if output_path.suffix.lower() not in cls.SUPPORTED_TEXT_SUFFIXES and output_path.suffix.lower() != carrier_path.suffix.lower():
+            raise ValueError("Output text carrier should retain the input extension or use .txt, .md, .csv or .json.")
 
         if output_path.resolve() in {
             carrier_path.resolve(),
@@ -112,14 +111,16 @@ class TextPayloadProcessor:
                 f"Output file already exists: {output_path}"
             )
 
-        if payload_path.stat().st_size > cls.MAX_TEXT_PAYLOAD_SIZE:
+        if payload_path.name == PayloadCodec.ENCRYPTED_WRAPPER_FILENAME:
+            PayloadCodec.validate_package_payload_size(payload_path.name, payload_path.stat().st_size)
+        elif payload_path.stat().st_size > cls.MAX_TEXT_PAYLOAD_SIZE:
             raise ValueError(
                 f"TXT embedding supports payloads up to "
                 f"{cls.MAX_TEXT_PAYLOAD_SIZE} bytes."
             )
 
         if carrier_path.stat().st_size > cls.MAX_TEXT_CARRIER_SIZE:
-            raise ValueError("TXT carrier exceeds the 32 MB safety limit.")
+            raise ValueError("TXT carrier exceeds the 64 MB safety limit.")
         original_text, encoding = cls._decode_carrier(
             carrier_path.read_bytes()
         )
@@ -149,6 +150,14 @@ class TextPayloadProcessor:
 
         encoded_output = output_text.encode(encoding)
 
+        # Enforce the same bound on write and read. Without this preflight a
+        # successful embed could create a carrier that extraction refuses.
+        if len(encoded_output) > cls.MAX_TEXT_CARRIER_SIZE:
+            raise ValueError(
+                "The encoded TXT carrier would exceed the 64 MB extraction limit. "
+                "Use a smaller payload or a larger carrier format."
+            )
+
         if encoding == "utf-16-le":
             encoded_output = b"\xff\xfe" + encoded_output
 
@@ -174,13 +183,8 @@ class TextPayloadProcessor:
                 f"TXT carrier file not found: {carrier_path}"
             )
 
-        if carrier_path.suffix.lower() != ".txt":
-            raise ValueError(
-                "Text payload extraction requires a .txt carrier."
-            )
-
         if carrier_path.stat().st_size > cls.MAX_TEXT_CARRIER_SIZE:
-            raise ValueError("TXT carrier exceeds the 32 MB safety limit.")
+            raise ValueError("TXT carrier exceeds the 64 MB safety limit.")
         text, _encoding = cls._decode_carrier(
             carrier_path.read_bytes()
         )

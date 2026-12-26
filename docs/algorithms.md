@@ -1,63 +1,80 @@
-# Algorithms and byte layouts
+# Algorithms and data layouts
 
-This document describes the current implementation. Detection results are indicators and do not, by themselves, prove hidden data or tampering.
+Analysis outputs are indicators. They require human review and do not independently prove hidden data, tampering or malicious intent.
 
-## Image carriers (PNG/BMP)
+## Image analysis and payloads
 
-The unencrypted package is written bit-by-bit, most-significant bit first, into the least-significant bit of eligible RGB channel bytes. Alpha is not used. PNG and BMP are the only image payload carriers. JPEG is analysis-only.
+### Payload package
 
-For password-protected images, the package prefix containing the payload header, filename and encrypted-envelope bootstrap is sequential. The remaining ciphertext is distributed in blocks of eight RGB channel positions. Argon2id derives a master key from the password and 16-byte random salt; HKDF-SHA256 derives different keys using the context labels `INFosec-Toolkit-v2/aes-256-gcm` and `INFosec-Toolkit-v2/image-position`. An eight-round HMAC-SHA256 Feistel permutation plus cycle walking maps each payload byte to a reproducible unique block. The body positions can therefore be regenerated during extraction.
+PNG/BMP carriers store package bits in eligible RGB channel LSBs. The image alpha channel is not changed by payload embedding. The processor checks capacity before writing and rejects multi-frame/unsupported high-bit-depth input when a safe preservation path is unavailable. PNG palette/grayscale/RGB transparency is expanded to RGBA before writing, retaining the alpha values.
 
-PNG text metadata, EXIF, ICC profile, DPI and selected colour/transparency fields are retained where Pillow supports them; BMP DPI is retained. APNG multi-frame and 16-bit PNG carriers are rejected for payload embedding because converting them to the supported 8-bit single-frame representation would silently discard information.
+### Forensic bit-plane and LSB views
 
-The analysis plugin can export 24 grayscale bit-plane images (R/G/B × bits 0–7) with `--bit-planes DIR`. It reports per-channel LSB statistics and performs a bounded printable-text/signature scan over packed channel LSBs.
+The image plugin calculates eight bit planes for each RGB channel and, where requested, alpha. It scans bounded sequences from each source bit index (0–7) using:
 
-## WAV carriers
+- Individual R/G/B channels.
+- Interleaved RGB and BGR orders, plus RGBA/BGRA when alpha is present.
+- Row-major and column-major traversal for RGB/BGR.
+- MSB-first and LSB-first byte packing.
 
-Payload embedding uses one LSB per integer PCM sample. Supported sample widths are 8, 16, 24 and 32 bits; the least-significant byte of each little-endian sample is modified. Package bits are written most-significant bit first. IEEE floating-point and extensible WAV are rejected. The processor checks file size, sample format and available capacity before writing a new output file.
+The `--lsb-views` export writes black/white bit visualisations, candidate packed byte streams and R XOR G, R XOR B, and G XOR B views. It never modifies the source image. Signature/text matches are candidate leads; natural image data can generate false positives.
 
-The forensic plugin enumerates RIFF chunks, parses common `LIST/INFO` fields and Broadcast-WAV `bext` metadata, and lists unknown chunk IDs. It calculates amplitude, RMS, peak, clipping, zero-crossing, FFT frequency, spectral centroid/rolloff, band energy and spectral-flatness values. Windowed autocorrelation looks for repeated-signal lag candidates from approximately 0.5 ms through 500 ms. Windowed RMS/spectral-flatness values estimate relative noise-floor changes, and adjacent windows are compared for possible phase discontinuities. Stereo channels are compared for correlation and relative delay. These are heuristic indicators; music, speech and ordinary edits can produce similar measurements.
+### Encrypted image placement
 
-A WAV spectrogram can be exported with `--spectrogram path.png`. The export uses a short-time Fourier transform with a 512-sample Hann window and 128-sample hop.
+The encrypted package prefix—package header, filename and encryption bootstrap (envelope header, salt, nonce)—is placed sequentially so extraction can discover and authenticate it. The encrypted body is distributed through reproducible keyed positions. Argon2id derives master key material; version 2 uses HKDF-SHA256 with distinct context labels for AES-GCM and placement. An HMAC-SHA256 Feistel permutation maps each payload byte to unique channel blocks. Deterministic placement is required so extraction can regenerate the same positions. Legacy version 1 encrypted carriers remain readable.
+
+## WAV audio analysis and payloads
+
+Payload embedding uses one LSB per integer PCM sample. 8-, 16-, 24- and 32-bit PCM are supported; floating-point and unsupported WAV encodings are rejected. The interleaved stream is preserved in frame/channel order. Capacity and carrier-size checks run before output creation.
+
+Analysis reports full WAV metadata and duration while decoding at most the configured sample window (default 100,000 frames and eight channels). It calculates amplitude/RMS/peak/clipping/zero crossings, FFT dominant frequencies, spectral centroid/rolloff, frequency-band energy, spectral flatness, bounded LSB streams, windowed noise-floor changes, phase/reversal cues, echo/repetition candidates and channel relationships. Stereo interleaved sample scans complement the separate-channel scans. Heuristics can be affected by music, speech, silence and ordinary edits.
+
+The spectrogram exporter uses a short-time Fourier transform and is owned by the audio plugin, not the image plugin.
 
 ## TXT carriers
 
-Payload bits and the package filename are represented using zero-width Unicode markers between start/end delimiters. Bits are encoded most-significant bit first using U+200B for zero and U+200C for one. UTF-8 and BOM-marked UTF-16 are supported. This representation is detectable through Unicode inspection and is limited to a 2 MiB payload and 32 MiB carrier.
+The package bytes and original filename are encoded between zero-width Unicode delimiters. U+200B represents a zero bit and U+200C a one bit, written most-significant bit first. The processor supports UTF-8 and BOM-marked UTF-16, a 2 MiB payload limit and a 64 MiB encoded carrier limit. This technique is detectable by Unicode inspection.
 
 ## PDF and DOCX carriers
 
-PDF payloads are stored as a named embedded-file attachment. DOCX payloads are stored as an additional ZIP package member using `ZIP_STORED`, avoiding the high-compression extraction defect where a very compressible payload could not be reconstructed from the expected byte stream. DOCX package inspection is bounded by entry count, expanded size and compression-ratio limits. Both methods are discoverable by container inspection.
+PDF payloads are stored as embedded-file attachments. Attachment analysis applies per-item and total expansion budgets and does not execute attachment content or JavaScript. PDF text indicators include invisible rendering modes, tiny text, white fill and text positioned outside the page box; these are indicators, not definitive proof.
 
-PDF analysis inspects metadata, pages, annotations, forms, attachment names and bounded attachment content digests/signatures, JavaScript/open-action indicators, font resources, invisible text rendering mode (`3 Tr`), very small font sizes and incremental-revision markers. It does not execute JavaScript or attachments and does not perform OCR.
+DOCX payloads are stored as an additional `.ifspayld` package member using `ZIP_STORED`, with an explicit `[Content_Types].xml` declaration. The document body remains intact. DOCX inspection is bounded and examines body/header/footer/footnotes/endnotes/comments, Unicode tricks, hidden and white/tiny text, comments, tracked changes, fonts/styles, embedded objects, relationships, ZIP CRC status and unreferenced members.
 
-DOCX analysis examines body/header/footer/notes formatting, hidden text, white/tiny text, comments, tracked changes, fonts/styles, embedded objects, relationships, ZIP CRC results, unreferenced members and suspicious package paths. Findings are indicators for human review.
+Microsoft Word can rewrite or strip unknown parts when a document is edited/saved. The project validates the package with Python/LibreOffice-compatible readers; a final Word desktop check is still recommended on Windows.
 
-## Legacy payload package and checksum
+## ZIP archive analysis and payloads
 
-The unencrypted package fixed header uses Python struct format `>8sBHQI` (23 bytes):
+The ZIP analysis plugin reports member names, sizes, compression methods, CRC outcomes, encrypted-member skips, duplicate names, suspicious paths, symlinks, future/unusual timestamps, compression ratios, nested archives, prefix/gap/trailing byte ranges and local-header/central-directory inconsistencies. Nested archive analysis has a maximum depth and aggregate byte budget. Encrypted members are listed and skipped for CRC reads; analysis continues on other members.
+
+ZIP payload embedding adds a dedicated stored member. It does not extract archive members to disk during analysis. Archive size, entry count and expanded bytes are bounded.
+
+## Video analysis and payloads
+
+The video plugin uses FFmpeg through `imageio-ffmpeg` to identify metadata, sample frames, compute RGB/luma statistics, scan frame LSB streams, inspect container structure and decode a bounded audio segment. Frame sampling, audio duration, total file size, frame count and pixels per frame are bounded.
+
+Payload embedding writes a new Matroska `.mkv` carrier with FFV1 lossless video. A plain package is placed sequentially across frame RGB LSBs. Protected data uses the common authenticated envelope and a frame-derived keyed HMAC placement permutation. Extraction regenerates the same locations. The capacity estimate is approximate and excludes alignment/header overhead. Lossy re-encoding commonly alters LSB values; `verify-video` compares the payload hashes for one supplied original/re-encoded pair.
+
+## Legacy package and integrity
+
+The unencrypted fixed header uses struct format `>8sBHQI` (23 bytes):
 
 | Field | Size | Meaning |
 |---|---:|---|
 | Magic | 8 bytes | `IFSPAYLD` |
-| Version | 1 byte | Currently 1 |
-| Filename length | 2 bytes | UTF-8 byte count |
-| Payload length | 8 bytes | Original file size |
+| Version | 1 byte | Legacy unencrypted package version 1 |
+| Filename length | 2 bytes | UTF-8 filename byte count |
+| Payload length | 8 bytes | Stored payload byte count |
 | CRC32 | 4 bytes | Accidental-corruption check |
 
-The header is followed by the UTF-8 filename bytes and the original payload bytes. CRC32 is not a cryptographic authenticator; anyone changing a payload can recompute it. AES-GCM authentication is used for protected packages.
+The header is followed by the UTF-8 filename and payload bytes. CRC32 is not cryptographic authentication. AES-GCM is used for authenticated encrypted packages.
 
 ## Encrypted envelope
 
-The encrypted envelope fixed header uses `>8sBIIIBB` (23 bytes): magic `IFSPENC1`, version, ciphertext length, Argon2id memory cost (KiB), iteration count, lane count and reserved flags. It is followed by a 16-byte random salt, a 12-byte random nonce, and AES-GCM ciphertext including its 16-byte authentication tag. The complete header, salt and nonce are associated authenticated data. Fixed KDF parameters are checked before running Argon2id so untrusted carriers cannot request arbitrary resource costs.
+The encrypted envelope stores magic/version, ciphertext length and fixed Argon2id parameters, followed by a random 16-byte salt, random 12-byte nonce and AES-GCM ciphertext/tag. Header, salt and nonce are authenticated as associated data. KDF costs are validated against supported fixed values before key derivation. Version 2 derives separate encryption and placement keys with HKDF-SHA256; version 1 decrypts with the legacy key schedule.
 
-Version 2 uses HKDF-SHA256 to separate encryption and position-selection keys. Version 1 decrypts using the historical direct Argon2id key for backward compatibility.
+## Detection and reporting
 
-## File identification, signatures and archives
+Format detectors validate signatures and basic structure before selection. A mostly printable text fallback can accept text beginning with bytes such as `BM` or `PK`; NUL-heavy binary data is not treated as ordinary text. ZIP logical-end detection and signature scanning are bounded triage operations, not a full binwalk replacement.
 
-Format detectors validate actual file signatures and basic structure; a text fallback can therefore accept text beginning with `BM` or `PK` rather than treating those two characters alone as proof of an image/archive. ZIP logical-end scanning searches backward in bounded chunks for the end-of-central-directory record, which allows PDF/DOCX/archive appended-data checks to work when a large tail follows a valid container. The signature scanner is a bounded triage aid, not a full replacement for binwalk.
-
-The ZIP plugin is read-only. It reports member names, sizes, CRCs, compression methods, duplicate/suspicious paths, symlink attributes, timestamps, compression ratios, `testzip()` CRC results and trailing bytes. It never extracts or executes archive members. JPEG analysis is also read-only and reports marker/segment information and data after the EOI marker.
-
-## Analysis interpretation
-
-LSB balance, printable LSB strings, bit-plane patterns, spectral flatness, autocorrelation peaks, relative noise floors, phase discontinuities, Unicode confusables and appended bytes are screening indicators. Benign files can produce unusual results. Findings need format-aware human review; this toolkit is not a malware scanner or a substitute for specialist forensic validation.
+The default terminal view shows format-specific facts, bounded-analysis notes and a concise list of indicators. Complete findings and offsets are available in JSON; image bit-plane/LSB images and video frame previews are exported only when requested.

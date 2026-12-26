@@ -124,3 +124,20 @@ def test_analyze_cli_exports_bit_planes(tmp_path, capsys):
     main(["analyze", str(carrier), "--bit-planes", str(destination), "--no-exiftool"])
     assert len(list(destination.glob("*.png"))) == 24
     assert "Exported 24 bit-plane images" in capsys.readouterr().out
+
+
+def test_interactive_menu_exits_cleanly_when_input_ends(monkeypatch, capsys):
+    from infosec_toolkit.cli import _interactive_menu
+
+    answers = iter(["4", ""])
+
+    # The third input raises StopIteration; emulate terminal EOF explicitly.
+    def input_with_eof(_prompt=""):
+        try:
+            return next(answers)
+        except StopIteration as error:
+            raise EOFError from error
+
+    monkeypatch.setattr("builtins.input", input_with_eof)
+    assert _interactive_menu() == 0
+    assert "Goodbye." in capsys.readouterr().out

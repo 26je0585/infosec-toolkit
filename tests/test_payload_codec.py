@@ -144,8 +144,24 @@ def test_rejects_payload_length_over_limit():
         PayloadCodec.MAX_PAYLOAD_SIZE + 1,
     )
 
-    with pytest.raises(ValueError, match="limit"):
+    # The filename is stored immediately after the fixed header, so the
+    # decoder first verifies that the declared body is present. A complete
+    # package is then checked against the filename-specific payload limit.
+    with pytest.raises(ValueError, match="truncated"):
         PayloadCodec.decode(package)
+
+
+def test_filename_specific_size_limits_allow_encrypted_wrapper_only():
+    PayloadCodec.validate_package_payload_size(
+        PayloadCodec.ENCRYPTED_WRAPPER_FILENAME,
+        PayloadCodec.MAX_PAYLOAD_SIZE + 2048,
+    )
+
+    with pytest.raises(ValueError, match="limit"):
+        PayloadCodec.validate_package_payload_size(
+            "ordinary.txt",
+            PayloadCodec.MAX_PAYLOAD_SIZE + 1,
+        )
 
 @pytest.mark.parametrize(
     "filename",

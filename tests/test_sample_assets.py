@@ -21,3 +21,25 @@ def test_shipped_wav_sample_has_encrypted_demo_capacity_and_info_metadata():
     report = AudioPlugin().analyze(carrier)["audio"]["riff_container"]
     assert report["list_info_metadata"]["INAM"] == "Infosec Toolkit sample.wav"
     assert "XTRA" in report["unknown_chunk_ids"]
+
+
+def test_shipped_zip_sample_supports_archive_analysis():
+    from infosec_toolkit.plugins.archive.plugin import ZipArchivePlugin
+
+    project_root = Path(__file__).resolve().parents[1]
+    carrier = project_root / "samples" / "carriers" / "sample.zip"
+    report = ZipArchivePlugin().analyze(carrier)
+    assert report["archive"]["member_count"] >= 2
+    assert report["archive"]["nested_archive_findings"]
+
+
+def test_shipped_video_sample_supports_analysis():
+    import pytest
+    pytest.importorskip("imageio_ffmpeg")
+    from infosec_toolkit.plugins.video.plugin import VideoPlugin
+
+    project_root = Path(__file__).resolve().parents[1]
+    carrier = project_root / "samples" / "carriers" / "sample.mkv"
+    report = VideoPlugin().analyze(carrier)
+    assert report["video"]["frame_count"] > 0
+    assert report["video"]["audio_stream_present"] is True

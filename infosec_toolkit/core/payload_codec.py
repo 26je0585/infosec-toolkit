@@ -16,7 +16,11 @@ class PayloadCodec:
     HEADER = struct.Struct(">8sBHQI")
 
     MAX_FILENAME_BYTES = 255
+    # This is the limit for the actual recovered payload. The outer package
+    # can be slightly larger when it contains the encrypted envelope wrapper.
     MAX_PAYLOAD_SIZE = 100 * 1024 * 1024
+    MAX_ENCODED_PAYLOAD_SIZE = MAX_PAYLOAD_SIZE + 4096
+    ENCRYPTED_WRAPPER_FILENAME = "__infosec_encrypted_payload__.ifspenc"
 
     @classmethod
     def _validate_filename(cls, filename: str) -> bytes:
@@ -74,13 +78,32 @@ class PayloadCodec:
             )
 
     @classmethod
+    def validate_package_payload_size(cls, filename: str, payload_size: int) -> None:
+        """Validate the bytes stored after a package filename.
+
+        The encrypted wrapper is larger than the original payload because it
+        contains an authenticated envelope header, salt, nonce and GCM tag.
+        Keep the original file-size limit while reserving a small bounded
+        allowance for that wrapper metadata.
+        """
+        if filename == cls.ENCRYPTED_WRAPPER_FILENAME:
+            if isinstance(payload_size, bool) or not isinstance(payload_size, int):
+                raise TypeError("Payload size must be an integer.")
+            if payload_size < 0:
+                raise ValueError("Payload size cannot be negative.")
+            if payload_size > cls.MAX_ENCODED_PAYLOAD_SIZE:
+                raise ValueError("Encrypted wrapper exceeds the package envelope size limit.")
+            return
+        cls._validate_payload_size(payload_size)
+
+    @classmethod
     def required_size(
         cls,
         filename: str,
         payload_size: int,
     ) -> int:
         encoded_name = cls._validate_filename(filename)
-        cls._validate_payload_size(payload_size)
+        cls.validate_package_payload_size(filename, payload_size)
 
         return cls.HEADER.size + len(encoded_name) + payload_size
 
@@ -135,7 +158,8 @@ class PayloadCodec:
         if filename_size == 0 or filename_size > cls.MAX_FILENAME_BYTES:
             raise ValueError("Package contains an invalid filename length.")
 
-        cls._validate_payload_size(payload_size)
+        if payload_size > cls.MAX_ENCODED_PAYLOAD_SIZE:
+            raise ValueError("Payload package exceeds the encoded size limit.")
 
         package_size = (
             cls.HEADER.size + filename_size + payload_size
@@ -161,7 +185,7 @@ class PayloadCodec:
         payload_bytes = bytes(payload)
         payload_size = len(payload_bytes)
 
-        cls._validate_payload_size(payload_size)
+        cls.validate_package_payload_size(filename, payload_size)
 
         checksum = zlib.crc32(payload_bytes) & 0xFFFFFFFF
 
@@ -210,6 +234,7 @@ class PayloadCodec:
             ) from error
 
         cls._validate_filename(filename)
+        cls.validate_package_payload_size(filename, header_info["payload_size"])
 
         payload = package_bytes[filename_end:]
 

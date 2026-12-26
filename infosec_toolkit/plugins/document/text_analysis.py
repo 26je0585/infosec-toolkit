@@ -26,6 +26,12 @@ CONFUSABLE_LOOKALIKES = {
     "ɪ": "i", "ⅼ": "l", "ⅰ": "i", "Α": "A", "Β": "B", "Ε": "E",
     "Ζ": "Z", "Η": "H", "Ι": "I", "Κ": "K", "Μ": "M", "Ν": "N",
     "Ο": "O", "Ρ": "P", "Τ": "T", "Χ": "X", "Υ": "Y",
+    # Uppercase Cyrillic lookalikes are common in otherwise Latin identifiers.
+    "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H",
+    "О": "O", "Р": "P", "С": "C", "Т": "T", "Х": "X", "У": "Y",
+    "І": "I", "Ј": "J", "Ѕ": "S", "Ԝ": "W",
+    # Full-width Latin letters and digits normalise to ordinary ASCII forms.
+    **{chr(code): chr(code - 0xFEE0) for code in range(0xFF01, 0xFF5F)},
 }
 
 

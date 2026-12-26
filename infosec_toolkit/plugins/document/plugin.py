@@ -5,6 +5,7 @@ import xml.etree.ElementTree as ET
 import hashlib
 import posixpath
 import re
+import zlib
 
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,9 @@ MAX_DOCX_EXPANDED_SIZE = 100 * 1024 * 1024
 MAX_DOCX_ENTRIES = 10_000
 MAX_PDF_PAGES = 2_000
 MAX_PDF_TEXT_CHARACTERS = 1_500_000
+MAX_PDF_ATTACHMENT_SIZE = 16 * 1024 * 1024
+MAX_PDF_ATTACHMENT_TOTAL = 64 * 1024 * 1024
+MAX_PDF_ATTACHMENT_COMPRESSED_SIZE = 32 * 1024 * 1024
 
 WORD_NS = (
     "{http://schemas.openxmlformats.org/"
@@ -137,6 +141,42 @@ class DocumentPlugin(BasePlugin):
 
         return metadata_result
 
+    @staticmethod
+    def _bounded_pdf_attachment(attachment: Any, limit: int) -> tuple[bytes | None, str, int | None]:
+        """Decode only small, supported PDF attachment streams within a hard output cap."""
+        try:
+            stream = attachment._embedded_file
+            declared_size = attachment.size
+            if declared_size is not None and int(declared_size) > limit:
+                return None, "skipped_size_limit", int(declared_size)
+            raw = getattr(stream, "_data", None)
+            if not isinstance(raw, (bytes, bytearray)):
+                return None, "skipped_unavailable_raw_stream", declared_size
+            raw = bytes(raw)
+            if len(raw) > MAX_PDF_ATTACHMENT_COMPRESSED_SIZE:
+                return None, "skipped_compressed_size_limit", declared_size
+            filter_value = stream.get("/Filter")
+            if filter_value is None:
+                decoded = raw
+            else:
+                filters = list(filter_value) if isinstance(filter_value, (list, tuple)) else [filter_value]
+                filter_names = [str(item) for item in filters]
+                if len(filter_names) != 1 or filter_names[0] not in {"/FlateDecode", "/Fl"}:
+                    return None, "skipped_unsupported_filter", declared_size
+                decompressor = zlib.decompressobj()
+                decoded = decompressor.decompress(raw, limit + 1)
+                if len(decoded) > limit or decompressor.unconsumed_tail:
+                    return None, "skipped_size_limit", declared_size
+                tail = decompressor.flush()
+                if len(decoded) + len(tail) > limit:
+                    return None, "skipped_size_limit", declared_size
+                decoded += tail
+            if len(decoded) > limit:
+                return None, "skipped_size_limit", declared_size
+            return decoded, "inspected", declared_size
+        except Exception as error:
+            return None, f"inspection_error:{type(error).__name__}", None
+
     def _analyze_pdf(self, file_path: Path) -> dict[str, Any]:
         try:
             reader = PdfReader(str(file_path), strict=False)
@@ -213,6 +253,9 @@ class DocumentPlugin(BasePlugin):
         page_summaries: list[dict[str, Any]] = []
         invisible_text_rendering_mode_count = 0
         tiny_text_size_operator_count = 0
+        white_text_operator_count = 0
+        off_page_text_operator_count = 0
+        annotation_text_parts: list[str] = []
         pdf_fonts: dict[str, int] = {}
         unembedded_pdf_fonts: list[str] = []
         file_attachment_annotation_count = 0
@@ -253,6 +296,25 @@ class DocumentPlugin(BasePlugin):
                     1 for match in re.findall(rb"/[^\s/]+\s+([0-9]+(?:\.[0-9]+)?)\s+Tf\b", content_bytes)
                     if float(match) <= 3.0
                 )
+                # White fill colour and text matrices well outside the page box
+                # are review indicators. Content streams can use transforms, so
+                # these checks deliberately report candidates rather than verdicts.
+                white_text_operator_count += len(re.findall(
+                    rb"(?<![\w.])1(?:\.0+)?\s+1(?:\.0+)?\s+1(?:\.0+)?\s+rg\b|(?<![\w.])1(?:\.0+)?\s+g\b",
+                    content_bytes,
+                ))
+                try:
+                    left, bottom = float(page.mediabox.left), float(page.mediabox.bottom)
+                    right, top = float(page.mediabox.right), float(page.mediabox.top)
+                    for matrix_match in re.finditer(
+                        rb"([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+Tm\b",
+                        content_bytes,
+                    ):
+                        x, y = float(matrix_match.group(5)), float(matrix_match.group(6))
+                        if x < left - 50 or x > right + 50 or y < bottom - 50 or y > top + 50:
+                            off_page_text_operator_count += 1
+                except (AttributeError, TypeError, ValueError):
+                    pass
                 resources_for_fonts = page.get("/Resources")
                 resources_for_fonts = resources_for_fonts.get_object() if resources_for_fonts is not None else {}
                 fonts = resources_for_fonts.get("/Font", {})
@@ -304,11 +366,15 @@ class DocumentPlugin(BasePlugin):
                         if file_spec:
                             attachment_name = str(file_spec.get("/UF") or file_spec.get("/F") or "(unnamed)")
                             file_attachment_annotation_names.append(attachment_name[:500])
+                    annotation_title = str(annotation.get("/T", ""))[:500]
+                    annotation_contents = str(annotation.get("/Contents", ""))[:2_000]
+                    if annotation_title or annotation_contents:
+                        annotation_text_parts.append(annotation_title + " " + annotation_contents)
                     if len(annotation_details) < 500:
                         annotation_details.append({
                             "subtype": subtype,
-                            "title": str(annotation.get("/T", ""))[:500],
-                            "contents": str(annotation.get("/Contents", ""))[:2_000],
+                            "title": annotation_title,
+                            "contents": annotation_contents,
                             "page_number": page_index + 1,
                         })
 
@@ -318,38 +384,53 @@ class DocumentPlugin(BasePlugin):
                 )
 
         try:
-            attachments = reader.attachments
-            attachment_names = sorted(str(name) for name in attachments.keys())
+            attachment_objects = list(reader.attachment_list)
+            attachment_names = sorted({str(item.name) for item in attachment_objects})
             attachment_details = []
-            for attachment_name in attachment_names:
-                attachment_values = attachments.get(attachment_name, [])
-                if not isinstance(attachment_values, list):
-                    attachment_values = [attachment_values]
+            total_attachment_bytes = 0
+            for attachment_name in attachment_names[:500]:
+                matching = [item for item in attachment_objects if str(item.name) == attachment_name]
                 item_details = []
-                for value in attachment_values[:100]:
-                    if isinstance(value, bytes):
+                for attachment in matching[:100]:
+                    remaining_budget = max(0, MAX_PDF_ATTACHMENT_TOTAL - total_attachment_bytes)
+                    per_item_limit = min(MAX_PDF_ATTACHMENT_SIZE, remaining_budget)
+                    if per_item_limit <= 0:
+                        item_details.append({"status": "skipped_total_size_limit"})
+                        continue
+                    value, status, declared_size = self._bounded_pdf_attachment(attachment, per_item_limit)
+                    details: dict[str, Any] = {
+                        "status": status,
+                        "declared_size_bytes": declared_size,
+                    }
+                    if value is not None:
+                        total_attachment_bytes += len(value)
                         signatures = []
                         for label, signature in (("PDF", b"%PDF-"), ("ZIP", b"PK\x03\x04"), ("PNG", b"\x89PNG\r\n\x1a\n"), ("JPEG", b"\xff\xd8\xff"), ("ELF", b"\x7fELF")):
                             if value.startswith(signature):
                                 signatures.append(label)
-                        item_details.append({
+                        details.update({
                             "size_bytes": len(value),
                             "sha256": hashlib.sha256(value).hexdigest(),
                             "header_hex": value[:32].hex(" "),
                             "detected_header_types": signatures,
                         })
+                    item_details.append(details)
                 attachment_details.append({
-                    "name": attachment_name,
-                    "item_count": len(attachment_values),
+                    "name": attachment_name[:500],
+                    "item_count": len(matching),
                     "items": item_details,
-                    "sizes_bytes": [len(value) for value in attachment_values if isinstance(value, bytes)],
                 })
+            if len(attachment_objects) > 500:
+                result["notes"].append("PDF attachment listing was truncated at 500 attachments.")
+            if any(
+                item.get("status", "").startswith("skipped_")
+                for attachment in attachment_details for item in attachment["items"]
+            ):
+                result["notes"].append("Some PDF attachment contents were not decoded because a safety limit or unsupported filter was encountered; names remain available.")
         except Exception:
             attachment_names = []
             attachment_details = []
-            result["notes"].append(
-                "PDF attachment names could not be read."
-            )
+            result["notes"].append("PDF attachment names could not be read safely.")
 
         try:
             fields = reader.get_fields() or {}
@@ -417,7 +498,7 @@ class DocumentPlugin(BasePlugin):
                 "attachment_details": attachment_details,
                 "annotation_types": annotation_types,
                 "annotation_details": annotation_details,
-                "text_analysis": analyze_text_content("\n".join(extracted_text_parts)),
+                "text_analysis": analyze_text_content("\n".join(extracted_text_parts + annotation_text_parts)),
                 "xmp_metadata_present": xmp_metadata_present,
                 "open_action_present": open_action_present,
                 "javascript_present": javascript_present,
@@ -426,6 +507,8 @@ class DocumentPlugin(BasePlugin):
                 "file_attachment_annotation_names": sorted(set(file_attachment_annotation_names)),
                 "invisible_text_rendering_mode_count": invisible_text_rendering_mode_count,
                 "tiny_text_size_operator_count": tiny_text_size_operator_count,
+                "white_text_operator_count": white_text_operator_count,
+                "off_page_text_indicator_count": off_page_text_operator_count,
                 "pdf_font_summary": {
                     "font_resource_counts": pdf_fonts,
                     "unembedded_font_names": sorted(unembedded_pdf_fonts),
@@ -631,17 +714,20 @@ class DocumentPlugin(BasePlugin):
 
             comments_count = 0
             comment_details: list[dict[str, Any]] = []
+            comments_text_parts: list[str] = []
 
             if "word/comments.xml" in archive.namelist():
                 comments_root = ET.fromstring(archive.read("word/comments.xml"))
                 comment_nodes = comments_root.findall(WORD_NS + "comment")
                 comments_count = len(comment_nodes)
                 for comment in comment_nodes[:500]:
+                    comment_text = "".join(node.text or "" for node in comment.iter(WORD_NS + "t"))[:2_000]
+                    comments_text_parts.append(comment_text)
                     comment_details.append({
                         "id": comment.attrib.get(WORD_NS + "id", ""),
                         "author": comment.attrib.get(WORD_NS + "author", ""),
                         "date": comment.attrib.get(WORD_NS + "date", ""),
-                        "text": "".join(node.text or "" for node in comment.iter(WORD_NS + "t"))[:2_000],
+                        "text": comment_text,
                     })
 
             body_formatting = self._xml_formatting_findings(document_xml)
@@ -678,12 +764,28 @@ class DocumentPlugin(BasePlugin):
             custom_xml_parts = sorted(name for name in entry_names if name.startswith("customXml/"))
             style_parts = sorted(name for name in entry_names if name == "word/styles.xml")
             part_formatting: dict[str, Any] = {}
-            for part_name in header_parts + footer_parts + style_parts + [name for name in entry_names if name in {"word/footnotes.xml", "word/endnotes.xml"}]:
+            text_analysis_by_part: dict[str, Any] = {}
+            supplementary_text_parts: list[str] = list(comments_text_parts)
+            supplementary_parts = header_parts + footer_parts + style_parts + [
+                name for name in entry_names
+                if name in {"word/footnotes.xml", "word/endnotes.xml"}
+            ]
+            for part_name in supplementary_parts:
                 try:
                     part_root = ET.fromstring(archive.read(part_name))
+                    part_text = "".join(
+                        node.text or "" for node in part_root.iter()
+                        if node.tag in {WORD_NS + "t", WORD_NS + "delText"}
+                    )
+                    if part_text:
+                        supplementary_text_parts.append(part_text)
                     part_formatting[part_name] = self._xml_formatting_findings(part_root)
+                    text_analysis_by_part[part_name] = analyze_text_content(part_text)
                 except (ET.ParseError, KeyError, RuntimeError):
                     part_formatting[part_name] = {"inspection_error": True}
+                    text_analysis_by_part[part_name] = {"inspection_error": True}
+            if comments_text_parts:
+                text_analysis_by_part["word/comments.xml"] = analyze_text_content("\n".join(comments_text_parts))
             extra_hidden_runs = sum(item.get("hidden_run_count", 0) for item in part_formatting.values())
             extra_hidden_characters = sum(item.get("hidden_text_character_count", 0) for item in part_formatting.values())
             white_text_run_count = sum(item.get("white_text_run_count", 0) for item in part_formatting.values())
@@ -789,7 +891,8 @@ class DocumentPlugin(BasePlugin):
                     table_count,
                     python_docx_table_count,
                 ),
-                "text_analysis": analyze_text_content(combined_text),
+                "text_analysis": analyze_text_content("\n".join([combined_text, *supplementary_text_parts])),
+                "text_analysis_by_part": text_analysis_by_part,
                 "hidden_run_count": hidden_run_count + extra_hidden_runs,
                 "hidden_text_character_count": hidden_character_count + extra_hidden_characters,
                 "hidden_formatting_by_part": part_formatting,
@@ -842,8 +945,8 @@ class DocumentPlugin(BasePlugin):
         output_path: Path,
         password: str | None = None,
     ) -> Path:
-        suffix = Path(carrier_path).suffix.lower()
-        if suffix == ".txt":
+        detected_format = FileDetector().detect(Path(carrier_path))
+        if detected_format == "txt":
             from ...core.text_payload import TextPayloadProcessor
             return embed_with_processor(
                 TextPayloadProcessor, carrier_path, payload_path, output_path, password
@@ -857,13 +960,16 @@ class DocumentPlugin(BasePlugin):
         carrier_path: Path,
         output_dir: Path,
         password: str | None = None,
+        require_encrypted: bool = False,
     ) -> Path:
-        suffix = Path(carrier_path).suffix.lower()
-        if suffix == ".txt":
+        detected_format = FileDetector().detect(Path(carrier_path))
+        if detected_format == "txt":
             from ...core.text_payload import TextPayloadProcessor
             return extract_with_processor(
-                TextPayloadProcessor, carrier_path, output_dir, password
+                TextPayloadProcessor, carrier_path, output_dir, password,
+                require_encrypted=require_encrypted,
             )
         return extract_with_processor(
-            DocumentPayloadProcessor, carrier_path, output_dir, password
+            DocumentPayloadProcessor, carrier_path, output_dir, password,
+            require_encrypted=require_encrypted,
         )

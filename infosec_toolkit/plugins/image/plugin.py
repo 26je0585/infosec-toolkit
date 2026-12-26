@@ -271,8 +271,8 @@ class ImagePlugin(BasePlugin):
         return results
 
     @staticmethod
-    def export_bit_planes(carrier_path: Path, output_dir: Path) -> list[Path]:
-        """Write 24 grayscale RGB bit-plane images (8 per colour channel)."""
+    def export_bit_planes(carrier_path: Path, output_dir: Path, include_alpha: bool = False) -> list[Path]:
+        """Write grayscale RGB bit planes and optionally the alpha bit planes."""
         carrier_path = Path(carrier_path)
         output_dir = Path(output_dir)
         if not carrier_path.is_file():
@@ -284,14 +284,77 @@ class ImagePlugin(BasePlugin):
                 raise ValueError("Bit-plane export supports PNG, BMP and JPEG images.")
             if source.width * source.height > ImageCapacityAnalyzer.MAX_IMAGE_PIXELS:
                 raise ValueError("Image exceeds the configured pixel analysis limit.")
-            rgb = np.asarray(source.convert("RGB"), dtype=np.uint8)
-        for channel_index, channel_name in enumerate(("red", "green", "blue")):
-            values = rgb[:, :, channel_index]
+            mode = "RGBA" if include_alpha and ("A" in source.getbands() or "transparency" in source.info) else "RGB"
+            pixels = np.asarray(source.convert(mode), dtype=np.uint8)
+        channel_names = ("red", "green", "blue", "alpha") if pixels.shape[2] == 4 else ("red", "green", "blue")
+        for channel_index, channel_name in enumerate(channel_names):
+            values = pixels[:, :, channel_index]
             for bit in range(8):
                 plane = (((values >> bit) & 1) * 255).astype(np.uint8)
                 target = output_dir / f"{channel_name}_bit_{bit}.png"
                 with exclusive_binary_file(target) as stream:
                     Image.fromarray(plane, mode="L").save(stream, format="PNG")
+                outputs.append(target)
+        return outputs
+
+    @staticmethod
+    def export_lsb_views(
+        carrier_path: Path,
+        output_dir: Path,
+        *,
+        include_alpha: bool = False,
+        bit_order: str = "both",
+    ) -> list[Path]:
+        """Export interleaved LSB pixel views and candidate packed byte streams.
+
+        Each channel-order view is exported as a readable black/white PNG. The
+        packed stream is also stored as a .bin file for both requested bit
+        orders so students can inspect candidate bytes without changing source.
+        """
+        from ...core.safe_io import exclusive_binary_file
+
+        if bit_order not in {"both", "msb", "lsb"}:
+            raise ValueError("bit_order must be 'both', 'msb' or 'lsb'.")
+        source_path = Path(carrier_path)
+        target_dir = Path(output_dir)
+        if not source_path.is_file():
+            raise FileNotFoundError(f"Image file not found: {source_path}")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        outputs: list[Path] = []
+        with Image.open(source_path) as source:
+            if (source.format or "").lower() not in {"png", "bmp", "jpeg"}:
+                raise ValueError("LSB views support PNG, BMP and JPEG images.")
+            if source.width * source.height > ImageCapacityAnalyzer.MAX_IMAGE_PIXELS:
+                raise ValueError("Image exceeds the configured pixel analysis limit.")
+            has_alpha = "A" in source.getbands() or "transparency" in source.info
+            mode = "RGBA" if include_alpha and has_alpha else "RGB"
+            pixels = np.asarray(source.convert(mode), dtype=np.uint8)
+            channel_names = ("RGBA", "BGRA") if mode == "RGBA" else ("RGB", "BGR")
+            channel_orders = (("RGB", (0, 1, 2)), ("BGR", (2, 1, 0)))
+            if mode == "RGBA":
+                channel_orders += (("RGBA", (0, 1, 2, 3)), ("BGRA", (2, 1, 0, 3)))
+            orders = ("big", "little") if bit_order == "both" else (("big",) if bit_order == "msb" else ("little",))
+            for label, indices in channel_orders:
+                stream = pixels[:, :, list(indices)].reshape(-1)
+                view = ((stream & 1) * 255).astype(np.uint8).reshape(source.height, source.width * len(indices))
+                view_path = target_dir / f"{label.lower()}_lsb_view.png"
+                with exclusive_binary_file(view_path) as handle:
+                    Image.fromarray(view, mode="L").save(handle, format="PNG")
+                outputs.append(view_path)
+                for order in orders:
+                    packed = np.packbits(stream & 1, bitorder=order).tobytes()
+                    stream_path = target_dir / f"{label.lower()}_lsb_{'msb' if order == 'big' else 'lsb'}_bytes.bin"
+                    with exclusive_binary_file(stream_path) as handle:
+                        handle.write(packed)
+                    outputs.append(stream_path)
+            # Channel-XOR views are useful for comparing correlated colour
+            # planes without altering the source image.
+            rgb = pixels[:, :, :3]
+            for label, left, right in (("r_xor_g", 0, 1), ("r_xor_b", 0, 2), ("g_xor_b", 1, 2)):
+                difference = np.bitwise_xor(rgb[:, :, left], rgb[:, :, right])
+                target = target_dir / f"{label}.png"
+                with exclusive_binary_file(target) as handle:
+                    Image.fromarray(difference, mode="L").save(handle, format="PNG")
                 outputs.append(target)
         return outputs
 
@@ -401,32 +464,102 @@ class ImagePlugin(BasePlugin):
 
     @staticmethod
     def _lsb_stream_scan(image: Image.Image) -> dict[str, Any]:
-        findings: dict[str, Any] = {}
-        total_hits = 0
-        for channel_name in ("R", "G", "B"):
-            values = np.asarray(image.getchannel(channel_name), dtype=np.uint8).reshape(-1)
-            values = values[:2_000_000]
-            packed = np.packbits(values & 1, bitorder="big").tobytes()
+        """Scan per-channel and interleaved RGB/BGR/alpha LSB streams."""
+        signatures_map = (
+            ("IFSPAYLD", b"IFSPAYLD"),
+            ("IFSPENC1", b"IFSPENC1"),
+            ("PNG", b"\x89PNG\r\n\x1a\n"),
+            ("JPEG", b"\xff\xd8\xff"),
+            ("PDF", b"%PDF-"),
+            ("ZIP", b"PK\x03\x04"),
+            ("ELF", b"\x7fELF"),
+        )
+
+        def scan(values: np.ndarray, bitorder: str = "big", bit_index: int = 0, limit: int = 2_000_000) -> dict[str, Any]:
+            bounded = np.asarray(values, dtype=np.uint8).reshape(-1)[:limit]
+            bits = (bounded >> bit_index) & 1
+            packed = np.packbits(bits, bitorder=bitorder).tobytes()
             strings = [
-                match.group(0).decode("ascii", "replace")[:160]
+                match.group(0).decode("ascii", "replace")[:120]
                 for match in re.finditer(rb"[ -~]{8,}", packed)
-            ][:20]
-            signatures = []
-            for label, signature in (("PNG", b"\x89PNG\r\n\x1a\n"), ("JPEG", b"\xff\xd8\xff"), ("PDF", b"%PDF-"), ("ZIP", b"PK\x03\x04"), ("ELF", b"\x7fELF")):
-                offset = packed.find(signature)
-                if offset >= 0:
-                    signatures.append({"type": label, "offset_bytes": offset})
-            findings[channel_name] = {
-                "scanned_channel_values": int(values.size),
+            ][:10]
+            found = [
+                {"type": label, "offset_bytes": offset}
+                for label, signature in signatures_map
+                if (offset := packed.find(signature)) >= 0
+            ]
+            return {
+                "scanned_channel_values": int(bounded.size),
                 "packed_bytes": len(packed),
                 "candidate_printable_strings": strings,
-                "embedded_signatures": signatures,
+                "embedded_signatures": found,
+                "signature_matches": found,
+                "marker_matches": [item for item in found if item["type"].startswith("IFSP")],
+                "truncated_scan": int(np.asarray(values).size) > bounded.size,
+                "bit_order": bitorder,
+                "source_bit_index": bit_index,
             }
-            total_hits += len(strings) + len(signatures)
+
+        channels: dict[str, Any] = {}
+        for channel_name in ("R", "G", "B"):
+            channels[channel_name] = scan(np.asarray(image.getchannel(channel_name), dtype=np.uint8))
+
+        rgba = np.asarray(image.convert("RGBA"), dtype=np.uint8)
+        interleaved: dict[str, Any] = {}
+        channel_orders = (
+            ("RGB", (0, 1, 2)),
+            ("BGR", (2, 1, 0)),
+            ("RGBA", (0, 1, 2, 3)),
+            ("BGRA", (2, 1, 0, 3)),
+        )
+        for order, indices in channel_orders:
+            if order in {"RGBA", "BGRA"} and not ("A" in image.getbands() or "transparency" in image.info):
+                continue
+            stream = rgba[:, :, list(indices)].reshape(-1)
+            interleaved[order] = {
+                "msb_first": scan(stream, "big"),
+                "lsb_first": scan(stream, "little"),
+            }
+            if order in {"RGB", "BGR"}:
+                column_stream = np.transpose(rgba[:, :, list(indices)], (1, 0, 2)).reshape(-1)
+                interleaved[f"{order}_COLUMN_MAJOR"] = {
+                    "msb_first": scan(column_stream, "big"),
+                    "lsb_first": scan(column_stream, "little"),
+                }
+
+        bit_plane_scans: dict[str, Any] = {}
+        for bit_index in range(1, 8):
+            per_order: dict[str, Any] = {}
+            for order, indices in channel_orders:
+                if order in {"RGBA", "BGRA"} and not ("A" in image.getbands() or "transparency" in image.info):
+                    continue
+                stream = rgba[:, :, list(indices)].reshape(-1)
+                per_order[order] = {
+                    "msb_first": scan(stream, "big", bit_index=bit_index, limit=250_000),
+                    "lsb_first": scan(stream, "little", bit_index=bit_index, limit=250_000),
+                }
+            bit_plane_scans[f"bit_{bit_index}"] = per_order
+
+        total_hits = sum(
+            len(item.get("candidate_printable_strings", [])) + len(item.get("embedded_signatures", []))
+            for item in channels.values()
+        )
+        total_hits += sum(
+            len(view.get("candidate_printable_strings", [])) + len(view.get("embedded_signatures", []))
+            for group in interleaved.values() for view in group.values()
+        )
+        for group in bit_plane_scans.values():
+            for order_results in group.values():
+                total_hits += sum(
+                    len(view.get("candidate_printable_strings", [])) + len(view.get("embedded_signatures", []))
+                    for view in order_results.values()
+                )
         return {
-            "channels": findings,
+            "channels": channels,
+            "interleaved_orders": interleaved,
+            "higher_bit_plane_scans": bit_plane_scans,
             "candidate_count": total_hits,
-            "note": "LSB stream candidates are heuristic leads. Natural image data can produce printable strings or signature-like byte sequences.",
+            "note": "Per-channel and interleaved RGB/BGR streams are scanned in row/column order, both bit-packing orders, and source bit planes 0–7 with bounded sampling. Matches are heuristic leads, not proof of concealed data.",
         }
 
     def analyze(self, carrier_path: Path) -> dict[str, Any]:
@@ -554,11 +687,12 @@ class ImagePlugin(BasePlugin):
             keyed_image_placement=True,
         )
 
-    def extract(self, carrier_path: Path, output_dir: Path, password: str | None = None) -> Path:
+    def extract(self, carrier_path: Path, output_dir: Path, password: str | None = None, require_encrypted: bool = False) -> Path:
         return extract_with_processor(
             ImagePayloadProcessor,
             carrier_path,
             output_dir,
             password,
             keyed_image_placement=True,
+            require_encrypted=require_encrypted,
         )

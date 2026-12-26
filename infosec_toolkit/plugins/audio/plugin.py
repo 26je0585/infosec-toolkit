@@ -16,6 +16,11 @@ from ...core.plugin_interface import BasePlugin
 class AudioPlugin(BasePlugin):
     """Forensic analysis and payload processing for integer-PCM WAV files."""
 
+    # A 100k-frame cap keeps signal arrays and pairwise FFT comparisons bounded.
+    # File duration and metadata still describe the complete recording.
+    MAX_ANALYSIS_FRAMES = 100_000
+    MAX_ANALYSIS_CHANNELS = 8
+
     @property
     def name(self) -> str:
         return "Audio Plugin"
@@ -52,17 +57,19 @@ class AudioPlugin(BasePlugin):
         raise ValueError("Unsupported PCM sample width.")
 
     @staticmethod
-    def _lsb_stream_scan(raw_channel_bytes: np.ndarray) -> dict[str, Any]:
+    def _lsb_stream_scan(raw_channel_bytes: np.ndarray, bitorder: str = "big") -> dict[str, Any]:
         """Scan a bounded packed audio LSB stream for readable text/signatures."""
         low_bytes = np.asarray(raw_channel_bytes, dtype=np.uint8)
         scan_limit = min(int(low_bytes.size), 2_000_000)
         bits = (low_bytes[:scan_limit] & 1).astype(np.uint8)
-        packed = np.packbits(bits, bitorder="big").tobytes()
+        packed = np.packbits(bits, bitorder=bitorder).tobytes()
         import re
 
         printable = [match.group(0)[:160].decode("ascii", "replace")
                      for match in re.finditer(rb"[ -~]{8,}", packed)]
         signatures = {
+            "IFSPAYLD": b"IFSPAYLD",
+            "IFSPENC1": b"IFSPENC1",
             "PDF": b"%PDF-",
             "ZIP": b"PK\x03\x04",
             "PNG": b"\x89PNG\r\n\x1a\n",
@@ -80,6 +87,7 @@ class AudioPlugin(BasePlugin):
             "printable_runs": printable[:20],
             "signature_matches": matches,
             "truncated_scan": int(low_bytes.size) > scan_limit,
+            "bit_order": bitorder,
             "note": "LSB stream matches are heuristic indicators and may occur naturally.",
         }
 
@@ -394,6 +402,45 @@ class AudioPlugin(BasePlugin):
             "autocorrelation": self._autocorrelation_indicators(samples, sample_rate_hz),
         }
 
+    @staticmethod
+    def export_spectrogram(carrier_path: Path, output_path: Path) -> Path:
+        """Export a bounded, compact grayscale spectrogram for a PCM WAV file."""
+        import wave
+        from PIL import Image
+        from ...core.safe_io import exclusive_binary_file
+
+        with wave.open(str(carrier_path), "rb") as audio:
+            channels, width, rate, frames = audio.getnchannels(), audio.getsampwidth(), audio.getframerate(), audio.getnframes()
+            if frames <= 0 or channels <= 0 or rate <= 0 or width not in (1, 2, 3, 4):
+                raise ValueError("Unsupported WAV parameters for spectrogram export.")
+            if frames * channels * width > 64 * 1024 * 1024:
+                raise ValueError("WAV is too large for a full spectrogram export; use a shorter sample.")
+            raw = audio.readframes(frames)
+        samples = AudioPlugin._decode_pcm_samples(raw, width).reshape(frames, channels)[:, 0].astype(np.float64)
+        if samples.size < 256:
+            raise ValueError("WAV is too short for a useful spectrogram.")
+        frame_size, hop = 512, 128
+        if samples.size < frame_size:
+            frame_size = 2 ** int(np.floor(np.log2(samples.size)))
+            hop = max(1, frame_size // 4)
+        window = np.hanning(frame_size)
+        columns = []
+        for start in range(0, samples.size - frame_size + 1, hop):
+            frame = samples[start:start + frame_size]
+            magnitude = np.abs(np.fft.rfft(frame * window))
+            columns.append(20 * np.log10(magnitude + 1e-9))
+        if not columns:
+            raise ValueError("Could not create spectrogram windows from this WAV.")
+        matrix = np.stack(columns, axis=1)
+        matrix -= float(matrix.max())
+        matrix = np.clip((matrix + 80.0) * (255.0 / 80.0), 0, 255).astype(np.uint8)
+        image = Image.fromarray(np.flipud(matrix), mode="L")
+        output_path = Path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with exclusive_binary_file(output_path) as stream:
+            image.save(stream, format="PNG")
+        return output_path
+
     def analyze(self, carrier_path: Path) -> dict[str, Any]:
         carrier_path = Path(carrier_path)
         if not carrier_path.exists():
@@ -410,7 +457,10 @@ class AudioPlugin(BasePlugin):
                 frame_count = audio_file.getnframes()
                 compression_type = audio_file.getcomptype()
                 compression_name = audio_file.getcompname()
-                raw_audio = audio_file.readframes(frame_count)
+                if channel_count > self.MAX_ANALYSIS_CHANNELS:
+                    raise ValueError(f"WAV analysis supports up to {self.MAX_ANALYSIS_CHANNELS} channels.")
+                analyzed_frame_count = min(frame_count, self.MAX_ANALYSIS_FRAMES)
+                raw_audio = audio_file.readframes(analyzed_frame_count)
         except (wave.Error, EOFError, OSError) as error:
             raise ValueError("The file is not a valid readable WAV audio file.") from error
 
@@ -427,14 +477,15 @@ class AudioPlugin(BasePlugin):
 
         sample_width_bits = sample_width_bytes * 8
         duration = frame_count / sample_rate_hz
-        expected_bytes = frame_count * channel_count * sample_width_bytes
+        expected_bytes = analyzed_frame_count * channel_count * sample_width_bytes
+        total_audio_bytes = frame_count * channel_count * sample_width_bytes
         if len(raw_audio) != expected_bytes:
             raise ValueError("The WAV audio sample data is incomplete.")
         samples = self._decode_pcm_samples(raw_audio, sample_width_bytes)
-        if samples.size != frame_count * channel_count:
-            raise ValueError("The WAV sample count does not match its header.")
-        samples_by_frame = samples.reshape(frame_count, channel_count)
-        raw_bytes_by_frame = np.frombuffer(raw_audio, dtype=np.uint8).reshape(frame_count, channel_count, sample_width_bytes)
+        if samples.size != analyzed_frame_count * channel_count:
+            raise ValueError("The WAV sample count does not match the analysed frame count.")
+        samples_by_frame = samples.reshape(analyzed_frame_count, channel_count)
+        raw_bytes_by_frame = np.frombuffer(raw_audio, dtype=np.uint8).reshape(analyzed_frame_count, channel_count, sample_width_bytes)
 
         channel_results: dict[str, dict[str, Any]] = {}
         for index in range(channel_count):
@@ -446,6 +497,10 @@ class AudioPlugin(BasePlugin):
             )
 
         warnings: list[str] = []
+        if analyzed_frame_count < frame_count:
+            warnings.append(
+                f"Signal analysis sampled the first {analyzed_frame_count:,} of {frame_count:,} frames to bound memory use. File metadata and duration cover the complete recording."
+            )
         if sample_rate_hz < 8000:
             warnings.append("Sample rate is below 8 kHz; high-frequency content cannot be represented.")
         if sample_rate_hz > 192000:
@@ -468,20 +523,28 @@ class AudioPlugin(BasePlugin):
                 "compression_type": compression_type,
                 "compression_name": compression_name,
                 "estimated_bit_rate_bps": sample_rate_hz * channel_count * sample_width_bits,
-                "audio_data_bytes": expected_bytes,
+                "audio_data_bytes": total_audio_bytes,
+                "analysis_audio_bytes": expected_bytes,
                 "sample_rate_assessment": "common rate" if 8000 <= sample_rate_hz <= 192000 else "unusual rate; review warning",
             },
             "signal_analysis": {
-                "sample_count_per_channel": frame_count,
+                "sample_count_per_channel": analyzed_frame_count,
+                "analysis_truncated": analyzed_frame_count < frame_count,
+                "analysis_frame_limit": self.MAX_ANALYSIS_FRAMES,
+                "interleaved_stream_scan": {
+                    "msb_first": self._lsb_stream_scan(raw_bytes_by_frame[:, :, 0].reshape(-1), "big"),
+                    "lsb_first": self._lsb_stream_scan(raw_bytes_by_frame[:, :, 0].reshape(-1), "little"),
+                },
                 "channels": channel_results,
                 "channel_relationships": self._channel_relationships(samples_by_frame, sample_rate_hz),
                 "warnings": warnings,
                 "interpretation_note": "Frequency, phase relationship, autocorrelation and LSB statistics are descriptive indicators. They do not independently prove hidden data, editing or tampering.",
+                "resource_note": "Signal measurements use a bounded sample to keep memory use predictable. Duration and file metadata describe the complete WAV.",
             },
         }
 
     def embed(self, carrier_path: Path, payload_path: Path, output_path: Path, password: str | None = None) -> Path:
         return embed_with_processor(AudioPayloadProcessor, carrier_path, payload_path, output_path, password)
 
-    def extract(self, carrier_path: Path, output_dir: Path, password: str | None = None) -> Path:
-        return extract_with_processor(AudioPayloadProcessor, carrier_path, output_dir, password)
+    def extract(self, carrier_path: Path, output_dir: Path, password: str | None = None, require_encrypted: bool = False) -> Path:
+        return extract_with_processor(AudioPayloadProcessor, carrier_path, output_dir, password, require_encrypted=require_encrypted)

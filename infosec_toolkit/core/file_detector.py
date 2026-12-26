@@ -244,12 +244,16 @@ class FileDetector:
         except UnicodeDecodeError:
             return False
 
-        for character in decoded:
-            if character == "\x00":
-                return False
-
-            if ord(character) < 32 and character not in "\t\n\r\f":
-                return False
+        # Text can legitimately contain forensic control indicators such as
+        # ESC or an isolated NUL. Keep those bytes visible to the document
+        # analyser, but reject binary-looking samples with a high control rate.
+        controls = sum(
+            1 for character in decoded
+            if ord(character) < 32 and character not in "\t\n\r\f"
+        )
+        allowed_controls = max(4, int(len(decoded) * 0.005))
+        if controls > allowed_controls:
+            return False
 
         return True
 
@@ -267,6 +271,16 @@ class FileDetector:
 
         if header[:4] == b"RIFF" and header[8:12] == b"WAVE":
             return "wav"
+        if header[:4] == b"RIFF" and header[8:12] == b"AVI ":
+            return "avi"
+        if len(header) >= 12 and header[4:8] == b"ftyp":
+            return "mov" if header[8:12] == b"qt  " else "mp4"
+        if header.startswith(b"\x1aE\xdf\xa3"):
+            with file_path.open("rb") as file:
+                ebml_prefix = file.read(64 * 1024)
+            if b"webm" in ebml_prefix.lower():
+                return "webm"
+            return "mkv"
 
         if header.startswith(b"\x89PNG\r\n\x1a\n"):
             return "png"

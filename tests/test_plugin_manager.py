@@ -97,6 +97,9 @@ def test_plugin_import_failure_is_recorded_without_stopping_discovery(tmp_path, 
     sys.modules.pop("broken_plugins.bad", None)
 
 
-def test_payload_formats_exclude_analysis_only_jpeg_and_zip():
+def test_payload_formats_include_six_original_carriers_zip_and_video():
     from infosec_toolkit.core.payload_processor import PayloadProcessor
-    assert PayloadProcessor.supported_formats() == ("bmp", "docx", "pdf", "png", "txt", "wav")
+    formats = set(PayloadProcessor.supported_formats())
+    assert {"bmp", "docx", "pdf", "png", "txt", "wav", "zip"}.issubset(formats)
+    assert {"mp4", "mov", "mkv", "webm", "avi"}.issubset(formats)
+    assert "jpeg" not in formats

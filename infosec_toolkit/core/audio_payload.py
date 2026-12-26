@@ -269,8 +269,6 @@ class AudioPayloadProcessor:
                 "Payload package contains an invalid filename length."
             )
 
-        PayloadCodec._validate_payload_size(payload_size)
-
         package_size = (
             header_size + filename_size + payload_size
         )
@@ -280,9 +278,7 @@ class AudioPayloadProcessor:
                 "Embedded WAV payload is truncated or exceeds carrier capacity."
             )
 
-        recovered = PayloadCodec.decode(
-            read_bytes(package_size)
-        )
+        recovered = PayloadCodec.decode(read_bytes(package_size))
 
         output_dir.mkdir(
             parents=True,
