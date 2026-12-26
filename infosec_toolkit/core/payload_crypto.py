@@ -23,7 +23,8 @@ class PayloadCrypto:
     """Encrypt payload packages using Argon2id and AES-256-GCM."""
 
     MAGIC = b"IFSPENC1"
-    VERSION = 3
+    VERSION = 3  # Default for the existing video transport and public API.
+    IMAGE_VERSION = 4  # Individual-channel CSPRNG placement for new image carriers.
     PREVIOUS_VERSION = 2
     LEGACY_VERSION = 1
 
@@ -119,6 +120,8 @@ class PayloadCrypto:
             return cls.derive_subkey(master_key, b"image-position")
         if version == cls.VERSION:
             return cls.derive_v3_subkey(master_key, b"aes-ctr-position-generator")
+        if version == cls.IMAGE_VERSION:
+            return cls.derive_v3_subkey(master_key, b"aes-ctr-individual-channel-position-v4")
         raise ValueError(f"Unsupported encryption version: {version}.")
 
     @classmethod
@@ -130,6 +133,8 @@ class PayloadCrypto:
             return cls.derive_subkey(master_key, b"aes-256-gcm")
         if version == cls.VERSION:
             return cls.derive_v3_subkey(master_key, b"aes-256-gcm")
+        if version == cls.IMAGE_VERSION:
+            return cls.derive_v3_subkey(master_key, b"aes-256-gcm-image-v4")
         raise ValueError(f"Unsupported encryption version: {version}.")
 
     @classmethod
@@ -137,10 +142,14 @@ class PayloadCrypto:
         cls,
         plaintext: bytes,
         password: str,
+        version: int | None = None,
     ) -> bytes:
         """Return a versioned encrypted envelope."""
 
         cls.validate_password(password)
+        selected_version = cls.VERSION if version is None else version
+        if selected_version not in {cls.LEGACY_VERSION, cls.PREVIOUS_VERSION, cls.VERSION, cls.IMAGE_VERSION}:
+            raise ValueError(f"Unsupported encryption version: {selected_version}.")
 
         if not isinstance(plaintext, bytes):
             raise TypeError("Plaintext must be bytes.")
@@ -155,7 +164,7 @@ class PayloadCrypto:
 
         header = cls.HEADER.pack(
             cls.MAGIC,
-            cls.VERSION,
+            selected_version,
             ciphertext_size,
             cls.MEMORY_COST_KIB,
             cls.ITERATIONS,
@@ -163,7 +172,7 @@ class PayloadCrypto:
             0,
         )
 
-        key = cls.derive_encryption_key(password, salt, cls.VERSION)
+        key = cls.derive_encryption_key(password, salt, selected_version)
 
         # Authenticate the header, salt and nonce as well as the payload.
         associated_data = header + salt + nonce
@@ -196,7 +205,7 @@ class PayloadCrypto:
         if magic != cls.MAGIC:
             raise ValueError("Encrypted payload identifier is invalid.")
 
-        if version not in {cls.LEGACY_VERSION, cls.PREVIOUS_VERSION, cls.VERSION}:
+        if version not in {cls.LEGACY_VERSION, cls.PREVIOUS_VERSION, cls.VERSION, cls.IMAGE_VERSION}:
             raise ValueError(
                 f"Unsupported encryption version: {version}."
             )
@@ -338,13 +347,12 @@ class PayloadCrypto:
         domain_size: int,
         key: bytes,
     ):
-        """Select unique positions using an AES-CTR CSPRNG and partial Fisher-Yates.
+        """Choose unique positions with deterministic AES-CTR CSPRNG sampling.
 
-        A deterministic key stream is required so extraction can regenerate the
-        exact same positions. Rejection sampling avoids modulo bias, and the
-        partial Fisher-Yates shuffle guarantees that no payload byte reuses a
-        channel block. The returned prefix is a pseudorandom sample without
-        replacement from the channel-position domain.
+        A sparse partial Fisher-Yates shuffle is used instead of materializing
+        ``range(domain_size)`` as a NumPy array. It preserves the same sequence
+        as the original dense implementation while reducing memory from O(N)
+        to O(k), where k is the number of requested positions.
         """
         import numpy as np
 
@@ -355,16 +363,27 @@ class PayloadCrypto:
         if item_count == 0:
             return np.empty(0, dtype=np.int64)
 
-        dtype = np.uint32 if domain_size <= np.iinfo(np.uint32).max else np.uint64
-        positions = np.arange(domain_size, dtype=dtype)
         stream = cls._AESCTRStream(key)
+        swaps: dict[int, int] = {}
+        positions = np.empty(item_count, dtype=np.int64)
         for index in range(item_count):
             selected = index + stream.randbelow(domain_size - index)
+            chosen_value = swaps.get(selected, selected)
             if selected != index:
-                current_value = positions[index]
-                positions[index] = positions[selected]
-                positions[selected] = current_value
-        return positions[:item_count]
+                swaps[selected] = swaps.get(index, index)
+            swaps.pop(index, None)
+            positions[index] = chosen_value
+        return positions
+
+    @classmethod
+    def csprng_sample_channel_positions(
+        cls,
+        bit_count: int,
+        available_channel_count: int,
+        key: bytes,
+    ):
+        """Sample unique individual channel positions, not 8-channel blocks."""
+        return cls.csprng_permuted_indices(bit_count, available_channel_count, key)
 
     @classmethod
     def position_indices(
@@ -375,7 +394,7 @@ class PayloadCrypto:
         version: int,
     ):
         """Regenerate positions using the correct versioned algorithm."""
-        if version == cls.VERSION:
+        if version in {cls.VERSION, cls.IMAGE_VERSION}:
             return cls.csprng_permuted_indices(item_count, domain_size, key)
         if version in {cls.LEGACY_VERSION, cls.PREVIOUS_VERSION}:
             return cls.permuted_indices(item_count, domain_size, key)

@@ -243,7 +243,9 @@ def _review_points(data: dict[str, Any]) -> list[tuple[str, str]]:
                     forensic = channel.get("additional_forensics", {}) if isinstance(channel, dict) else {}
                     noise = forensic.get("windowed_noise_floor", {}) if isinstance(forensic, dict) else {}
                     phase = forensic.get("phase_discontinuities", {}) if isinstance(forensic, dict) else {}
-                    auto = forensic.get("autocorrelation", {}) if isinstance(forensic, dict) else {}
+                    # Autocorrelation is a sibling of additional_forensics in
+                    # the channel report; it is not nested inside that object.
+                    auto = channel.get("autocorrelation", {}) if isinstance(channel, dict) else {}
                     forensic_counts["noise-floor windows"] += len(noise.get("windows", [])) if isinstance(noise, dict) else 0
                     forensic_counts["phase/reversal candidates"] += len(phase.get("possible_reversals", [])) if isinstance(phase, dict) else 0
                     forensic_counts["echo/repetition candidates"] += len(auto.get("candidate_peaks", [])) if isinstance(auto, dict) else 0
@@ -270,6 +272,8 @@ def _review_points(data: dict[str, Any]) -> list[tuple[str, str]]:
 
     elif fmt in {"txt", "pdf", "docx"}:
         document = data.get("document", {})
+        if isinstance(document, dict) and document.get("appended_zip_detected") is True:
+            points.append(("REVIEW", "A ZIP archive is appended after the text content; the leading text and appended archive were treated as separate content."))
         analysis = document.get("text_analysis", {}) if isinstance(document, dict) else {}
         if isinstance(analysis, dict):
             for key, label in (
@@ -322,6 +326,42 @@ def _review_points(data: dict[str, Any]) -> list[tuple[str, str]]:
                 structural_indicators.append(f"{len(unembedded_fonts):,} unembedded PDF font resource(s)")
             if structural_indicators:
                 points.append(("INFO", "Document structure: " + "; ".join(structural_indicators[:5]) + "."))
+
+            annotation_count = int(document.get("annotation_count", 0) or 0)
+            annotation_types = document.get("annotation_types", {})
+            if annotation_count:
+                type_summary = []
+                if isinstance(annotation_types, dict):
+                    type_summary = [f"{str(name)}: {int(count)}" for name, count in annotation_types.items() if int(count or 0)]
+                suffix = " (" + ", ".join(type_summary[:4]) + ")" if type_summary else ""
+                points.append(("INFO", f"PDF contains {annotation_count:,} annotation(s){suffix}; inspect their contents and destinations."))
+
+            tiny_pdf_operators = int(document.get("tiny_text_size_operator_count", 0) or 0)
+            if tiny_pdf_operators:
+                points.append(("REVIEW", f"Found {tiny_pdf_operators:,} PDF text-size operator(s) at or below the tiny-text threshold."))
+            tiny_docx_runs = int(document.get("tiny_text_run_count_at_or_below_3pt", 0) or 0)
+            if tiny_docx_runs:
+                points.append(("REVIEW", f"Found {tiny_docx_runs:,} DOCX text run(s) at or below 3 pt."))
+
+            nested_images = document.get("nested_image_analyses", [])
+            if isinstance(nested_images, list):
+                analysed_images = [item for item in nested_images if isinstance(item, dict) and item.get("status") == "analysed"]
+                marker_images = [item for item in analysed_images if int(item.get("toolkit_payload_marker_count", 0) or 0) > 0]
+                if marker_images:
+                    points.append(("REVIEW", f"Found toolkit payload marker(s) inside {len(marker_images):,} embedded image(s)."))
+                if analysed_images and not marker_images:
+                    points.append(("INFO", f"Forensic image analysis completed for {len(analysed_images):,} embedded image(s)."))
+                skipped_images = [item for item in nested_images if isinstance(item, dict) and str(item.get("status", "")).startswith("skipped_")]
+                if skipped_images or document.get("nested_image_analysis_limited"):
+                    points.append(("INFO", f"Embedded image analysis was bounded; {len(skipped_images):,} image candidate(s) were skipped by limits."))
+
+            attachment_details = document.get("attachment_details", [])
+            if isinstance(attachment_details, list):
+                pdf_nested = [item.get("nested_image_analysis") for attachment in attachment_details if isinstance(attachment, dict) for item in attachment.get("items", []) if isinstance(item, dict) and isinstance(item.get("nested_image_analysis"), dict)]
+                pdf_markers = [item for item in pdf_nested if item.get("status") == "analysed" and int(item.get("toolkit_payload_marker_count", 0) or 0) > 0]
+                if pdf_markers:
+                    points.append(("REVIEW", f"Found toolkit payload marker(s) inside {len(pdf_markers):,} PDF attachment image(s)."))
+
             suspicious_members = document.get("suspicious_zip_member_names", [])
             if suspicious_members:
                 points.append(("REVIEW", f"Found {len(suspicious_members):,} suspicious DOCX package member name(s)."))
@@ -373,16 +413,38 @@ def _review_points(data: dict[str, Any]) -> list[tuple[str, str]]:
             if isinstance(signature_findings, list) and signature_findings:
                 toolkit = [item for item in signature_findings if isinstance(item, dict) and set(item.get("types", [])).intersection({"IFSPAYLD", "IFSPENC1"})]
                 executables = [item for item in signature_findings if isinstance(item, dict) and set(item.get("types", [])).intersection({"ELF", "MZ"})]
+                embedded_hits = [item for item in signature_findings if isinstance(item, dict) and item.get("matches")]
+                leading_only = [item for item in signature_findings if isinstance(item, dict) and not item.get("matches")]
                 if toolkit:
                     points.append(("REVIEW", f"Found toolkit payload markers in {len(toolkit):,} archive member(s)."))
                 if executables:
                     points.append(("REVIEW", f"Found executable-file signatures in {len(executables):,} archive member(s)."))
-                if not toolkit and not executables:
-                    points.append(("INFO", f"Inspected the first bytes of {len(signature_findings):,} archive member(s) and found embedded file signatures."))
+                if embedded_hits:
+                    points.append(("REVIEW", f"Found validated embedded file-signature indicators inside {len(embedded_hits):,} archive member(s)."))
+                if leading_only and not embedded_hits:
+                    points.append(("INFO", f"Identified file types from the leading bytes of {len(leading_only):,} archive member(s)."))
+            if archive.get("member_signature_scan_limited"):
+                points.append(("INFO", "Some archive members were not fully scanned because the embedded-signature byte, count or member-size budget was reached."))
             if archive.get("crc_integrity_check") == "failed":
                 points.append(("REVIEW", "At least one archive member failed its CRC integrity check."))
             elif archive.get("crc_integrity_check") == "partial":
                 points.append(("INFO", "Some encrypted or unsupported members were excluded from CRC testing."))
+            nested_images = archive.get("nested_image_findings", [])
+            if isinstance(nested_images, list):
+                analysed_images = [item for item in nested_images if isinstance(item, dict) and item.get("status") == "analysed"]
+                marker_images = [item for item in analysed_images if int(item.get("toolkit_payload_marker_count", 0) or 0) > 0]
+                if marker_images:
+                    points.append(("REVIEW", f"Found toolkit payload marker(s) inside {len(marker_images):,} archive image member(s)."))
+                elif analysed_images:
+                    points.append(("INFO", f"Forensic image analysis completed for {len(analysed_images):,} archive member image(s)."))
+                skipped_images = [item for item in nested_images if isinstance(item, dict) and str(item.get("status", "")).startswith("skipped_")]
+                if skipped_images or archive.get("nested_image_analysis_limited"):
+                    points.append(("INFO", f"Nested image analysis was bounded; {len(skipped_images):,} candidate(s) were skipped by limits."))
+            nested_findings = archive.get("nested_archive_findings", [])
+            if isinstance(nested_findings, list):
+                skipped_nested = [item for item in nested_findings if isinstance(item, dict) and str(item.get("status", "")).startswith("skipped_")]
+                if skipped_nested:
+                    points.append(("INFO", f"Nested archive inspection skipped {len(skipped_nested):,} item(s) because a depth, member-size or aggregate-byte limit was reached."))
             for key, label in (
                 ("suspicious_member_names", "suspicious archive member name(s)"),
                 ("duplicate_member_names", "duplicate archive member name(s)"),
@@ -398,6 +460,10 @@ def _review_points(data: dict[str, Any]) -> list[tuple[str, str]]:
     if not points:
         points.append(("OK", "No notable indicators were returned by the enabled checks."))
 
+    # Keep the compact display bounded, but preserve actionable REVIEW items
+    # ahead of informational coverage notes if many plugins contribute results.
+    severity_order = {"REVIEW": 0, "INFO": 1, "OK": 2}
+    points.sort(key=lambda item: severity_order.get(item[0], 3))
     result: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for severity, message in points:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import os
 import stat
 import unicodedata
@@ -40,6 +41,16 @@ def exclusive_binary_file(path: Path) -> Iterator[BinaryIO]:
     """
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
+    # Windows' O_CREAT | O_EXCL handling does not consistently reject a
+    # dangling symbolic link. lstat() observes the link itself (not its target)
+    # on every supported platform. Keep O_EXCL as the atomic second check to
+    # close the ordinary create race after this preflight.
+    try:
+        target.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(target))
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_BINARY"):
         flags |= os.O_BINARY

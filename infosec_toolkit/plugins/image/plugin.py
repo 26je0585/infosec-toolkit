@@ -15,6 +15,7 @@ from PIL.PngImagePlugin import PngInfo
 from ...core.image_capacity import ImageCapacityAnalyzer
 from ...core.file_detector import FileDetector
 from ...core.image_payload import ImagePayloadProcessor
+from ...core.payload_crypto import PayloadCrypto
 from ...core.payload_workflow import embed_with_processor, extract_with_processor
 from ...core.plugin_interface import BasePlugin
 from ...core.safe_io import exclusive_binary_file
@@ -797,6 +798,7 @@ class ImagePlugin(BasePlugin):
             output_path,
             password,
             keyed_image_placement=True,
+            envelope_version=PayloadCrypto.IMAGE_VERSION,
         )
 
     def extract(self, carrier_path: Path, output_dir: Path, password: str | None = None, require_encrypted: bool = False) -> Path:

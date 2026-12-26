@@ -259,7 +259,9 @@ def test_signature_scanner_finds_embedded_file_signature(tmp_path):
     from infosec_toolkit.core.signature_scanner import EmbeddedSignatureScanner
 
     path = tmp_path / "container.bin"
-    path.write_bytes(b"PREFIX" + b"\x89PNG\r\n\x1a\n" + b"payload")
+    embedded_png = tmp_path / "embedded.png"
+    Image.new("RGB", (3, 2), (30, 60, 90)).save(embedded_png)
+    path.write_bytes(b"PREFIX" + embedded_png.read_bytes() + b"payload")
     report = EmbeddedSignatureScanner.scan(path)
 
     assert report["performed"] is True

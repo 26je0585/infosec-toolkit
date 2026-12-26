@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import zipfile
+from tempfile import TemporaryDirectory
 import xml.etree.ElementTree as ET
 import hashlib
 import posixpath
@@ -14,6 +15,7 @@ from docx import Document as WordDocument
 from pypdf import PdfReader
 
 from ...core.file_detector import FileDetector
+from ...core.nested_analysis import MAX_NESTED_IMAGE_BYTES, analyze_nested_image_bytes, looks_like_image_prefix
 from ...core.document_payload import DocumentPayloadProcessor
 from ...core.plugin_interface import BasePlugin
 from ...core.payload_workflow import embed_with_processor, extract_with_processor
@@ -28,6 +30,8 @@ MAX_PDF_TEXT_CHARACTERS = 1_500_000
 MAX_PDF_ATTACHMENT_SIZE = 128 * 1024 * 1024
 MAX_PDF_ATTACHMENT_TOTAL = 160 * 1024 * 1024
 MAX_PDF_ATTACHMENT_COMPRESSED_SIZE = 128 * 1024 * 1024
+MAX_NESTED_IMAGE_TOTAL_BYTES = 32 * 1024 * 1024
+MAX_NESTED_IMAGE_COUNT = 32
 
 WORD_NS = (
     "{http://schemas.openxmlformats.org/"
@@ -95,8 +99,12 @@ class DocumentPlugin(BasePlugin):
         )
 
     @staticmethod
-    def _read_text_file(file_path: Path) -> tuple[str, str]:
+    def _read_text_file(file_path: Path, *, end_offset: int | None = None) -> tuple[str, str]:
         raw_data = file_path.read_bytes()
+        if end_offset is not None:
+            if end_offset < 0 or end_offset > len(raw_data):
+                raise ValueError("Text analysis boundary is outside the file.")
+            raw_data = raw_data[:end_offset]
 
         if raw_data.startswith((b"\xff\xfe", b"\xfe\xff")):
             try:
@@ -114,17 +122,27 @@ class DocumentPlugin(BasePlugin):
             ) from error
 
     def _analyze_txt(self, file_path: Path) -> dict[str, Any]:
-        text, encoding = self._read_text_file(file_path)
+        appended_zip = FileDetector.find_appended_zip_bounds(file_path)
+        text_end = appended_zip[0] if appended_zip else None
+        text, encoding = self._read_text_file(file_path, end_offset=text_end)
 
-        return {
+        result = {
             "file_name": file_path.name,
             "format": "txt",
             "file_size_bytes": file_path.stat().st_size,
             "document": {
                 "encoding": encoding,
                 "text_analysis": analyze_text_content(text),
+                "appended_zip_detected": appended_zip is not None,
+                "appended_zip_start_offset": appended_zip[0] if appended_zip else None,
+                "appended_zip_end_offset": appended_zip[1] if appended_zip else None,
             },
         }
+        if appended_zip:
+            result["notes"] = [
+                "A valid ZIP archive is appended after the text content. Text analysis was restricted to the leading text segment; inspect the appended archive separately."
+            ]
+        return result
 
     @staticmethod
     def _safe_pdf_metadata(reader: PdfReader) -> dict[str, str]:
@@ -414,6 +432,9 @@ class DocumentPlugin(BasePlugin):
                             "header_hex": value[:32].hex(" "),
                             "detected_header_types": signatures,
                         })
+                        nested_image = analyze_nested_image_bytes(value, attachment_name)
+                        if nested_image is not None:
+                            details["nested_image_analysis"] = nested_image
                     item_details.append(details)
                 attachment_details.append({
                     "name": attachment_name[:500],
@@ -427,6 +448,12 @@ class DocumentPlugin(BasePlugin):
                 for attachment in attachment_details for item in attachment["items"]
             ):
                 result["notes"].append("Some PDF attachment contents were not decoded because a safety limit or unsupported filter was encountered; names remain available.")
+            if any(
+                isinstance(item.get("nested_image_analysis"), dict)
+                and item["nested_image_analysis"].get("status") == "analysed"
+                for attachment in attachment_details for item in attachment["items"]
+            ):
+                result["notes"].append("Supported image attachments were analysed with the image forensics plugin under an 8 MiB per-image limit.")
         except Exception:
             attachment_names = []
             attachment_details = []
@@ -801,6 +828,54 @@ class DocumentPlugin(BasePlugin):
                 for name in entry_names
                 if name.startswith("word/media/")
             )
+            nested_image_analyses: list[dict[str, Any]] = []
+            nested_image_bytes = 0
+            nested_image_limit_reached = False
+            for item in entries:
+                if item.is_dir() or not (item.filename.startswith("word/media/") or item.filename.startswith("word/embeddings/")):
+                    continue
+                if len(nested_image_analyses) >= MAX_NESTED_IMAGE_COUNT:
+                    nested_image_limit_reached = True
+                    break
+                if item.file_size > MAX_NESTED_IMAGE_BYTES:
+                    nested_image_analyses.append({
+                        "member": item.filename[:500],
+                        "status": "skipped_member_size_limit",
+                        "size_bytes": item.file_size,
+                        "limit_bytes": MAX_NESTED_IMAGE_BYTES,
+                    })
+                    continue
+                if nested_image_bytes + item.file_size > MAX_NESTED_IMAGE_TOTAL_BYTES:
+                    nested_image_analyses.append({
+                        "member": item.filename[:500],
+                        "status": "skipped_total_size_limit",
+                        "size_bytes": item.file_size,
+                    })
+                    nested_image_limit_reached = True
+                    continue
+                try:
+                    with archive.open(item, "r") as member_stream:
+                        prefix = member_stream.read(16)
+                        if not looks_like_image_prefix(prefix):
+                            continue
+                        content = prefix + member_stream.read(MAX_NESTED_IMAGE_BYTES + 1 - len(prefix))
+                    if len(content) > MAX_NESTED_IMAGE_BYTES:
+                        nested_image_analyses.append({
+                            "member": item.filename[:500],
+                            "status": "skipped_member_size_limit",
+                            "size_bytes": len(content),
+                            "limit_bytes": MAX_NESTED_IMAGE_BYTES,
+                        })
+                        continue
+                    nested_image_bytes += len(content)
+                    nested_result = analyze_nested_image_bytes(content, item.filename)
+                    if nested_result is not None:
+                        nested_image_analyses.append(nested_result)
+                except (KeyError, RuntimeError, OSError, zipfile.BadZipFile):
+                    nested_image_analyses.append({
+                        "member": item.filename[:500],
+                        "status": "member_read_error",
+                    })
 
             external_relationship_count = 0
             referenced_parts = {"[Content_Types].xml", "_rels/.rels", "word/document.xml", "docProps/core.xml", "docProps/app.xml"}
@@ -853,28 +928,53 @@ class DocumentPlugin(BasePlugin):
             archive_context.__exit__(None, None, None)
 
         try:
-            word_document = WordDocument(str(file_path))
-            properties = word_document.core_properties
+            # python-docx's underlying ZipFile selects the final EOCD. If a
+            # valid ZIP was appended to this DOCX, pass it a bounded temporary
+            # copy of the leading DOCX package rather than letting the
+            # appended archive replace the document during metadata parsing.
+            primary_zip_end = FileDetector.find_zip_logical_end(file_path)
+            needs_bounded_copy = (
+                primary_zip_end is not None
+                and primary_zip_end < file_path.stat().st_size
+            )
+            if needs_bounded_copy:
+                with TemporaryDirectory(prefix="infosec-docx-analysis-") as temporary:
+                    normalized_path = Path(temporary) / "source.docx"
+                    remaining = primary_zip_end
+                    with file_path.open("rb") as source, normalized_path.open("wb") as destination:
+                        while remaining:
+                            chunk = source.read(min(1024 * 1024, remaining))
+                            if not chunk:
+                                raise ValueError("DOCX package ended before its ZIP directory.")
+                            destination.write(chunk)
+                            remaining -= len(chunk)
+                    word_document = WordDocument(str(normalized_path))
+                    properties = word_document.core_properties
+                    metadata = {
+                        "title": properties.title or "",
+                        "subject": properties.subject or "",
+                        "author": properties.author or "",
+                        "keywords": properties.keywords or "",
+                        "created": properties.created.isoformat() if properties.created else None,
+                        "modified": properties.modified.isoformat() if properties.modified else None,
+                        "last_modified_by": properties.last_modified_by or "",
+                    }
+                    python_docx_table_count = len(word_document.tables)
+            else:
+                word_document = WordDocument(str(file_path))
+                properties = word_document.core_properties
 
-            metadata = {
-                "title": properties.title or "",
-                "subject": properties.subject or "",
-                "author": properties.author or "",
-                "keywords": properties.keywords or "",
-                "created": (
-                    properties.created.isoformat()
-                    if properties.created else None
-                ),
-                "modified": (
-                    properties.modified.isoformat()
-                    if properties.modified else None
-                ),
-                "last_modified_by": (
-                    properties.last_modified_by or ""
-                ),
-            }
+                metadata = {
+                    "title": properties.title or "",
+                    "subject": properties.subject or "",
+                    "author": properties.author or "",
+                    "keywords": properties.keywords or "",
+                    "created": properties.created.isoformat() if properties.created else None,
+                    "modified": properties.modified.isoformat() if properties.modified else None,
+                    "last_modified_by": properties.last_modified_by or "",
+                }
 
-            python_docx_table_count = len(word_document.tables)
+                python_docx_table_count = len(word_document.tables)
 
         except Exception as error:
             raise ValueError(
@@ -921,6 +1021,8 @@ class DocumentPlugin(BasePlugin):
                 },
                 "embedded_object_names": embedded_objects,
                 "image_count": image_count,
+                "nested_image_analyses": nested_image_analyses,
+                "nested_image_analysis_limited": nested_image_limit_reached,
                 "external_relationship_count": external_relationship_count,
                 "zip_member_count": len(entries),
                 "zip_members": [
@@ -934,6 +1036,7 @@ class DocumentPlugin(BasePlugin):
             },
             "notes": [
                 "DOCX inspection reads document structure and metadata; it does not execute embedded objects.",
+                "Supported images in media/embedding members are analysed under per-image and aggregate byte limits.",
                 "An indicator such as hidden formatting or an external relationship is not proof of malicious content.",
             ],
         }

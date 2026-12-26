@@ -173,6 +173,20 @@ class HeaderAnalyzer:
         return None
 
     def _check_pdf_end(self, file_path: Path) -> dict[str, Any]:
+        # A valid ZIP tail is more specific than a generic non-whitespace tail.
+        # Report its full byte length, including EOCD's zero-valued comment size.
+        appended_zip = FileDetector.find_appended_zip_bounds(file_path)
+        if appended_zip is not None:
+            start, _end = appended_zip
+            appended_bytes = file_path.stat().st_size - start
+            return {
+                "checked": True,
+                "detected": True,
+                "appended_bytes": appended_bytes,
+                "offset_bytes": start,
+                "method": "Validated ZIP archive appended after PDF content",
+                "note": "A structurally valid ZIP archive follows the PDF content.",
+            }
         marker = b"%%EOF"
         position = self._find_last_marker(file_path, marker)
         if position is None:
@@ -218,8 +232,8 @@ class HeaderAnalyzer:
                 "checked": False,
                 "detected": None,
                 "appended_bytes": None,
-                "method": "ZIP end-of-central-directory record (whole-file reverse scan)",
-                "note": "Could not locate a complete ZIP end record.",
+                "method": "Leading ZIP package end-of-central-directory record",
+                "note": "Could not locate the leading ZIP package end record.",
             }
         file_size = file_path.stat().st_size
         appended = max(0, file_size - logical_end)
@@ -228,7 +242,7 @@ class HeaderAnalyzer:
             "detected": appended > 0,
             "appended_bytes": appended,
             "offset_bytes": logical_end,
-            "method": "ZIP end-of-central-directory record (whole-file reverse scan)",
+            "method": "Leading ZIP package end-of-central-directory record",
             "note": "Bytes follow the ZIP end record." if appended else "No bytes follow the ZIP end record.",
         }
 

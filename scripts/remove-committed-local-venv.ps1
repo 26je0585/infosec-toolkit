@@ -1,5 +1,7 @@
 $ErrorActionPreference = "Stop"
 
+Write-Warning "This script only removes the known generated environment from the current Git index and working tree. It does NOT erase historical commits or cached GitHub objects. A history rewrite and force-push require a separate approved maintenance operation."
+
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Push-Location $repoRoot
 try {
@@ -23,7 +25,7 @@ try {
         Remove-Item -LiteralPath $localExport -Recurse -Force
     }
 
-    Write-Host "Done. Verify with: git ls-files -- '~/**'"
+    Write-Host "Current-index cleanup finished. This does not remove historical Git objects. Verify the current index with: git ls-files -- '~/**'"
 }
 finally {
     Pop-Location

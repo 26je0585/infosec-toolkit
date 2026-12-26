@@ -31,7 +31,18 @@ jobs:
         run: python -m compileall -q infosec_toolkit tests
 
       - name: Run test suite
-        run: python -m pytest -q
+        run: |
+          python -c "from pathlib import Path; Path('test-results').mkdir(exist_ok=True)"
+          python -m pytest -vv --tb=long --junitxml=test-results/junit.xml
+
+      - name: Upload platform test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-results-${{ matrix.os }}
+          path: test-results/junit.xml
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Verify CLI version
         run: python -m infosec_toolkit --version

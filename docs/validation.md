@@ -1,8 +1,8 @@
 # Validation record
 
-This document records checks performed on the source package in the current development workspace. It distinguishes completed local tests from platform/external-tool checks that still require a separate machine.
+This document records checks performed on the current audit-remediation source tree. It distinguishes local evidence from platform and desktop-tool checks that require a separate environment.
 
-## Automated validation in the current workspace
+## Automated validation in this workspace
 
 Environment: Linux container, Python 3.13.5, Pillow 12.3.0, NumPy 2.3.5, pypdf 5.9.0, python-docx 1.2.0, cryptography 46.0.4, Rich 15.0.0, imageio-ffmpeg 0.6.0 and pytest 9.0.2.
 
@@ -10,43 +10,49 @@ Commands:
 
 ```bash
 python -m compileall -q infosec_toolkit tests
-python -m pytest -q
+python -m pytest -q --durations=20
 python -m infosec_toolkit --version
 ```
 
-Latest local run after the audit-remediation and read-only image-format pass: **263 passed, 0 failed**. The added regression coverage includes:
+Latest complete source-tree validation: **284 passed, 1 skipped, 0 failed** across four non-overlapping test batches covering every test module. The batch results were 59 passed; 97 passed / 1 skipped; 87 passed; and 41 passed. The one skip is the test for pypdf's scoped configuration API because this offline workspace currently has pypdf 5.9.0. The project metadata requires `pypdf>=7.4.2`; CI installs the declared dependency and should execute that test rather than skip it. `compileall` passed, and the version command returned `infosec-toolkit 1.0.0`.
 
-- Nested interleaved image LSB marker aggregation and compact-report visibility.
-- PNG/WAV appended-data and embedded signature findings in the report.
-- Oversized TXT encrypted-wrapper preflight before carrier decode/large string allocation.
-- PDF/DOCX content-based dispatch when the carrier extension is renamed.
-- PDF attachment stream extraction at the previous 32 MiB boundary and a 34 MiB PDF payload round trip.
-- Version-3 authenticated envelope and deterministic, unique, keyed AES-CTR CSPRNG placement; version-1/version-2 backward compatibility.
-- WAV marker scanning in a later bounded window and whole-file streaming analysis.
-- Third-party plugin entry-point discovery and plugin-supplied report summaries/findings.
-- PDF executable attachment and DOCX embedded-object reporting; ZIP member signatures.
-- Image chi-square pair screening, GIF/TIFF/WebP content detection and read-only analysis, and document metadata/whitespace indicators.
-- CLI version, interactive menu/video verification, and regression tests for full reports.
-- Existing suite coverage for archive, document, image, audio, video, CLI, plugin, payload and safe-I/O behavior.
+Regression coverage added for the final audit includes:
 
-These results are from this development workspace and do not substitute for CI on a clean GitHub checkout or a fresh Windows environment.
+- Genuine ZIP archives appended to PNG, BMP, WAV, JPEG, MKV, PDF, TXT, DOCX and ZIP files: plugin selection remains based on the leading carrier/package; the tail is reported rather than selected as a competing plugin. TXT analysis is restricted to the valid leading text segment, and DOCX parsing uses the leading DOCX ZIP package even when a second ZIP follows. The CLI and real-file paths are exercised, not only helper functions.
+- Deeply nested ZIP fixtures stop at the configured depth and the default report explicitly states that inspection was skipped at that boundary.
+- Clean ZIP and DOCX containers do not flag their own ZIP headers; random JPEG marker bytes do not become an embedded JPEG finding without a plausible JPEG frame/scan structure. For a ZIP-based carrier with another ZIP appended, the EOCD matching local member headers at offset zero is selected as the primary package and the second archive is reported as tail data.
+- A 76,000,000-byte deterministic high-entropy PDF attachment round trip. This is deliberately not repetitive test data, so its compressed stream remains above the historical 75,000,000-byte pypdf threshold. The recovered SHA-256 is compared with the source.
+- PDF scoped stream/decompression limits remain bounded to the toolkit's document limit and are applied only while processing PDFs.
+- A dangling-symlink output path is rejected by `exclusive_binary_file` after an `lstat` preflight, while `O_EXCL` remains the atomic creation guard.
+- Toolkit LSB markers inside image members of ZIPs, nested ZIPs, DOCX media/embeddings and PDF attachments are run through the ordinary image analyzer under explicit size/count/aggregate budgets.
+- Nested archive depth, member-size and aggregate-byte limits are surfaced as skipped-analysis information.
+- PDF annotations, tiny PDF/DOCX text, WAV phase/noise/autocorrelation indicators and document metadata/Unicode/whitespace findings are surfaced by the default compact report.
+- Version-4 encrypted PNG/BMP placement selects unique individual channel positions with the deterministic AES-CTR CSPRNG; regression tests preserve version-1, version-2 and version-3 extraction compatibility.
+- Existing core, plugin, audio, video, archive, document, payload, CLI and safe-I/O tests remain in the full suite.
 
-## External tools and platform boundaries
+The high-entropy 76 MB PDF regression passed locally under pypdf 5.9.0. The pypdf 7.4.2 scoped-configuration branch is not runtime-verified in this offline container; the API test is designed to run in CI after dependency installation.
 
-- ExifTool is optional. Mock/absence handling is tested, but a live ExifTool invocation must be verified on a machine where `exiftool -ver` works.
-- Microsoft Word desktop is not available in this environment. The DOCX output should receive a final open/save check in Word on Windows.
-- Windows CI has been added under `.github/workflows/tests.yml`; its result is pending until the workflow runs on GitHub.
-- A Windows test run must be performed on the exact release commit. A symlink safety test may be skipped when Windows permissions or Developer Mode do not allow symlink creation.
-- The signature scanner is a bounded triage tool, not a full replacement for binwalk or specialist forensic suites.
+## GitHub Actions and platform checks
 
-## Known technical limits
+The previous audited commit `50124516b8f205a3d94050664f33d185126ba182` passed Ubuntu CI and failed Windows CI in `test_exclusive_output_rejects_dangling_symlink`. The recovered Windows log showed that the dangling symlink was created successfully but the exclusive-write helper did not raise `FileExistsError`.
 
-- PDF text extraction is not OCR; image-only pages can have no extractable text.
-- PNG/BMP LSB scanning is heuristic and bounded; novel embedding algorithms are not guaranteed to be detected. BMP payload embedding is limited to 24-bit RGB to avoid silent mode/alpha changes.
-- Complete WAV recordings are analysed in bounded windows; windowing limits working memory but does not sample away later sections. Video frame analysis and its audio-stream segment remain bounded/sampled.
-- JPEG, GIF, TIFF and WebP analysis is read-only; payload embedding/extraction remains limited to PNG/BMP. GIF/TIFF/WebP pixel/channel and LSB measurements cover the first frame only for multi-frame files; only WebP receives a basic RIFF size check, not full chunk-level forensic validation.
+The current source now performs `Path.lstat()` before `os.open(O_CREAT | O_EXCL)`, so dangling links are treated as occupied names on Windows as well as POSIX. The existing regression test passes in this Linux workspace. **Windows Actions has not yet been rerun against these uncommitted source changes**; the fix must be pushed and the Windows matrix job must pass before claiming cross-platform CI completion. The workflow now saves a JUnit test report as an artifact to make future failures diagnosable.
+
+## External tools and manual checks
+
+- Claude's prior audit of commit `5012451` reported that live ExifTool 12.76 worked and returned metadata/author fields. It has not been rerun against this source tree.
+- Microsoft Word desktop is not available in this workspace. DOCX should be opened and saved in Word on Windows before claiming desktop compatibility.
+- The current source package was not tested on a physical Windows workstation. GitHub Actions is the required next platform check.
+
+## Known limits that are disclosed rather than hidden
+
+- PDF text extraction is not OCR; image-only pages may contain no extractable text.
+- PNG/BMP LSB scanning and statistical tests are heuristic. They cannot prove absence of concealed data and may generate leads requiring human review.
+- WAV analysis processes the complete supported recording in bounded windows. Video frame analysis remains sampled and video audio analysis remains limited to the configured first 30-second segment.
+- GIF, TIFF and WebP are read-only analysis formats. Multi-frame pixel/channel/LSB metrics currently describe the first frame; deeper format-specific parsing and payload embedding are not claimed.
+- ZIP/DOCX/PDF container inspection is budgeted. ZIP members receive bounded full-content signature scanning when eligible, while image members are passed through the image analyzer; oversized, encrypted or over-budget items are reported as skipped. This is not full recursive analysis of every arbitrary embedded document/media type.
 - Video payload embedding emits lossless FFV1 `.mkv`; lossy re-encoding can alter frame LSBs and destroy payloads.
-- Text zero-width steganography is detectable by Unicode analysis.
-- Unencrypted legacy packages use CRC32, not cryptographic authentication. Use password protection where authenticated integrity is required.
-- ExifTool live metadata results and Microsoft Word compatibility are external validations, not claimed as completed by this workspace run.
-- The existing Git history still contains a previously committed local virtual-environment export. Removing it from history requires a coordinated history rewrite and force-push; this is not part of this source-tree fix.
+- Text zero-width steganography is detectable by Unicode-aware inspection.
+- Unencrypted legacy packages use CRC32 for accidental-corruption detection, not cryptographic authentication. Password-protected packages use authenticated encryption.
+- Version-4 image envelopes use an explicit locator so extraction can find the encrypted data. The locator makes the presence of a protected payload detectable; it does not promise steganographic invisibility of the existence of encryption.
+- The previous repository history still contains a committed local virtual-environment export. The cleanup script only removes it from the current index/tree. Purging historical objects requires a coordinated history rewrite and force-push, which is deliberately not performed without explicit approval.

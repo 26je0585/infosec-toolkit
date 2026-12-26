@@ -27,6 +27,7 @@ def embed_with_processor(
     password: str | None = None,
     *,
     keyed_image_placement: bool = False,
+    envelope_version: int | None = None,
 ) -> Path:
     """Use one shared encryption workflow for every carrier plugin."""
     carrier_path = Path(carrier_path)
@@ -45,7 +46,11 @@ def embed_with_processor(
         payload_path.name,
         payload_path.read_bytes(),
     )
-    encrypted_envelope = PayloadCrypto.encrypt(original_package, password)
+    encrypted_envelope = PayloadCrypto.encrypt(
+        original_package,
+        password,
+        version=envelope_version,
+    )
 
     with tempfile.TemporaryDirectory(prefix="infosec-embed-") as temporary:
         wrapped_path = Path(temporary) / PayloadCrypto.WRAPPED_FILENAME

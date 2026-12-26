@@ -62,8 +62,8 @@ It does **not** print full histograms, raw sample arrays, page text, or large pe
 | PNG/BMP | RGB LSB | PNG transparency is preserved. BMP payload embedding accepts 24-bit RGB BMP only; palette, grayscale and 32-bit BMP carriers are rejected rather than silently changing their pixel mode or dropping alpha. |
 | WAV | One LSB per integer PCM sample | Supports 8/16/24/32-bit PCM; rejects unsupported encodings and insufficient capacity. |
 | TXT-family | Zero-width Unicode package markers | 2 MiB payload limit and 64 MiB encoded-carrier limit; detectable by Unicode-aware inspection. |
-| PDF/DOCX | Embedded attachment/custom package part | Payload bytes are stored without recompression where required for reliable recovery; document and attachment processing are bounded. |
-| ZIP | Dedicated stored member | Archive input/expanded-size/entry counts are bounded. Encrypted ZIP members are reported and skipped during CRC inspection. |
+| PDF/DOCX | Embedded attachment/custom package part | Payload bytes are stored without recompression where required for reliable recovery; document and attachment processing are bounded. Supported image attachments and DOCX media images receive nested image analysis. |
+| ZIP | Dedicated stored member | Archive input/expanded-size/entry counts are bounded. Unencrypted members receive a bounded full-content signature scan; image members and nested image members are passed through the image forensics plugin. Encrypted or over-budget items are reported as skipped. |
 | Video | Frame LSB; lossless FFV1 output | 16 MiB payload limit; output is Matroska `.mkv`. Input video, frame count, pixels per frame and audio scan have explicit limits. |
 
 The common payload workflow supports optional password protection:
@@ -71,12 +71,15 @@ The common payload workflow supports optional password protection:
 - Argon2id derives key material from the password and a fresh random salt.
 - AES-256-GCM encrypts and authenticates the payload envelope.
 - The 16-byte salt, 12-byte nonce, version and KDF parameters are stored and authenticated.
-- Version 3 derives separate encryption and position-selection keys with HKDF-SHA256. The position key drives an AES-CTR deterministic CSPRNG; unbiased rejection sampling and a partial Fisher-Yates selection choose unique channel blocks.
-- Existing version-1 and version-2 encrypted carriers remain readable with their original placement algorithms. Newly created protected image/video carriers use version 3.
+- Argon2id derives master key material and HKDF-SHA256 separates encryption and placement keys. AES-256-GCM authenticates the envelope, including its header, salt and nonce.
+- New protected PNG/BMP carriers use image transport version 4. An AES-CTR deterministic CSPRNG with unbiased rejection sampling selects unique individual channel positions (one bit per channel), not eight-channel blocks. The compact locator, ciphertext length, salt and nonce remain sequential so extraction can locate the versioned envelope; the package header, filename and encrypted body are distributed through the selected individual positions.
+- Protected video continues to use version 3 and its established unique eight-channel-block placement. Existing version-1, version-2 and version-3 encrypted carriers remain readable with their original layouts.
 - Unsafe names are rejected and output files are created exclusively (no overwrite).
 - `extract --require-encrypted` refuses plaintext packages rather than silently accepting a carrier that has been swapped for an unprotected one.
 
 CRC32 is retained in the legacy unencrypted package to detect accidental corruption. It is not a cryptographic authenticator; AES-GCM provides authenticated integrity for protected payloads.
+
+Dependency security notes are maintained in [`docs/dependency-security.md`](docs/dependency-security.md). Pillow CVE-2026-137940 currently affects the optional `ImageMath` integer divide/modulo path; this project does not import or call `PIL.ImageMath`. No fixed Pillow release is available as of 27 December 2026, so the project records the exposure and will take the first upstream fixed release rather than pinning to an unreleased version.
 
 ## Installation
 

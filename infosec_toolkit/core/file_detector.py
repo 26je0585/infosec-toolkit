@@ -63,13 +63,37 @@ class FileDetector:
     MAX_CONTENT_TYPES_SIZE = 1 * 1024 * 1024
 
     @staticmethod
-    def find_zip_logical_end(file_path: Path) -> int | None:
-        """Find a valid ZIP EOCD even when a file has large trailing data."""
+    def has_leading_zip_signature(file_path: Path) -> bool:
+        """Return True only when the file itself begins with a ZIP signature.
+
+        ``is_zip_package`` deliberately finds a ZIP archive anywhere in a
+        carrier so appended archives can be inspected. Format dispatch must
+        use this stricter predicate: otherwise a valid ZIP appended to a PNG,
+        WAV, JPEG or video file makes two unrelated plugins claim the carrier.
+        """
+        try:
+            with Path(file_path).open("rb") as stream:
+                header = stream.read(4)
+            return header in {b"PK\x03\x04", b"PK\x05\x06"}
+        except OSError:
+            return False
+
+    @staticmethod
+    def _zip_eocd_candidates(file_path: Path) -> list[int]:
+        """Return bounded, structurally plausible ZIP logical-end offsets.
+
+        More than one valid EOCD can exist when a ZIP is appended to another
+        ZIP-based package (notably DOCX). Keep the candidates so callers can
+        select the archive whose local members begin at the actual file start.
+        """
+        file_path = Path(file_path)
         file_size = file_path.stat().st_size
         signature = b"PK\x05\x06"
-        overlap = 3
+        overlap = len(signature) - 1
         chunk_size = 1024 * 1024
+        max_candidates = 512
         cursor = file_size
+        candidates: list[int] = []
         with file_path.open("rb") as stream:
             carry = b""
             while cursor > 0:
@@ -101,19 +125,118 @@ class FileDetector:
                                 and cd_size <= absolute
                                 and cd_offset <= absolute
                             ):
-                                return expected_end
+                                candidates.append(expected_end)
+                                if len(candidates) >= max_candidates:
+                                    return sorted(set(candidates), reverse=True)
                     search_from = position
                 if start == 0:
                     break
                 carry = block[:overlap]
                 cursor = start
-        return None
+        return sorted(set(candidates), reverse=True)
 
     @staticmethod
+    def _open_zip_at_end(file_path: Path, logical_end: int):
+        """Return an open ZipFile over a bounded view ending at ``logical_end``."""
+        stream = Path(file_path).open("rb")
+        bounded = _BoundedReader(stream, logical_end)
+        try:
+            archive = zipfile.ZipFile(bounded, "r")
+        except Exception:
+            stream.close()
+            raise
+        return stream, archive
+
+    @classmethod
+    def _candidate_is_leading_zip(cls, file_path: Path, logical_end: int) -> bool:
+        """Tell whether an EOCD candidate belongs to the ZIP at byte zero."""
+        stream = None
+        archive = None
+        try:
+            stream, archive = cls._open_zip_at_end(file_path, logical_end)
+            entries = archive.infolist()
+            if entries:
+                return min(int(item.header_offset) for item in entries) == 0
+            # Empty ZIPs have no local headers; their central directory starts
+            # at offset zero only when the empty archive itself starts there.
+            return int(getattr(archive, "start_dir", -1)) == 0
+        except (OSError, ValueError, zipfile.BadZipFile, RuntimeError):
+            return False
+        finally:
+            if archive is not None:
+                archive.close()
+            if stream is not None:
+                stream.close()
+
+    @classmethod
+    def find_zip_logical_end(cls, file_path: Path) -> int | None:
+        """Find the primary ZIP end for ZIP files, or an appended ZIP end otherwise.
+
+        For a file beginning with a ZIP signature, select the EOCD whose local
+        member headers begin at byte zero. This prevents a second valid ZIP
+        appended to a DOCX/ZIP from replacing the real leading container.
+        For non-ZIP carriers, return the last valid EOCD so appended ZIP tails
+        can still be identified and inspected as embedded content.
+        """
+        candidates = cls._zip_eocd_candidates(Path(file_path))
+        if not candidates:
+            return None
+        if cls.has_leading_zip_signature(Path(file_path)):
+            for candidate in candidates:
+                if cls._candidate_is_leading_zip(Path(file_path), candidate):
+                    return candidate
+            return None
+        return candidates[0]
+
+    @classmethod
+    def find_appended_zip_bounds(cls, file_path: Path) -> tuple[int, int] | None:
+        """Return the start/end offsets of a valid ZIP appended to a non-ZIP file.
+
+        A standards-compliant ZIP EOCD (including its maximum-length comment)
+        must occur within the final 65,557 bytes of the archive. Check this
+        small tail window first so ordinary large text files do not incur a
+        whole-file reverse scan just to rule out an appended ZIP.
+        """
+        path = Path(file_path)
+        if cls.has_leading_zip_signature(path):
+            return None
+        file_size = path.stat().st_size
+        tail_size = min(file_size, 22 + 65_535)
+        with path.open("rb") as source:
+            source.seek(file_size - tail_size)
+            tail = source.read(tail_size)
+        if b"PK\x05\x06" not in tail:
+            return None
+        logical_end = cls.find_zip_logical_end(path)
+        if logical_end is None:
+            return None
+        stream = None
+        archive = None
+        try:
+            stream, archive = cls._open_zip_at_end(path, logical_end)
+            entries = archive.infolist()
+            if not entries:
+                return None
+            start = min(int(item.header_offset) for item in entries)
+            if start <= 0 or start >= logical_end:
+                return None
+            stream.seek(start)
+            if stream.read(4) != b"PK\x03\x04":
+                return None
+            return start, logical_end
+        except (OSError, ValueError, zipfile.BadZipFile, RuntimeError):
+            return None
+        finally:
+            if archive is not None:
+                archive.close()
+            if stream is not None:
+                stream.close()
+
+    @classmethod
     @contextmanager
-    def open_zip_package(file_path: Path) -> Iterator[zipfile.ZipFile]:
-        """Open the valid ZIP portion of a file, excluding appended bytes."""
-        logical_end = FileDetector.find_zip_logical_end(file_path)
+    def open_zip_package(cls, file_path: Path) -> Iterator[zipfile.ZipFile]:
+        """Open the primary ZIP package, excluding any appended archive/data."""
+        logical_end = cls.find_zip_logical_end(Path(file_path))
         if logical_end is None:
             raise zipfile.BadZipFile("ZIP end-of-central-directory record was not found.")
         with Path(file_path).open("rb") as stream:
@@ -137,6 +260,8 @@ class FileDetector:
         The content-types XML entry is size-limited before it is read.
         """
 
+        if not FileDetector.has_leading_zip_signature(file_path):
+            return False
         if not FileDetector.is_zip_package(file_path):
             return False
 
@@ -221,8 +346,7 @@ class FileDetector:
 
     @staticmethod
     def looks_like_text(file_path: Path) -> bool:
-        """Return True for a UTF-8 or BOM-marked UTF-16 text sample."""
-
+        """Return True for UTF-8/BOM-marked text, including text before a ZIP tail."""
         try:
             with file_path.open("rb") as file:
                 sample = file.read(8192)
@@ -232,30 +356,40 @@ class FileDetector:
         if not sample:
             return True
 
-        if sample.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-            decoder = codecs.getincrementaldecoder("utf-16")("strict")
-        elif sample.startswith(codecs.BOM_UTF8):
-            decoder = codecs.getincrementaldecoder("utf-8-sig")("strict")
-        else:
-            decoder = codecs.getincrementaldecoder("utf-8")("strict")
+        def acceptable_text(data: bytes) -> bool:
+            if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+                decoder = codecs.getincrementaldecoder("utf-16")("strict")
+            elif data.startswith(codecs.BOM_UTF8):
+                decoder = codecs.getincrementaldecoder("utf-8-sig")("strict")
+            else:
+                decoder = codecs.getincrementaldecoder("utf-8")("strict")
+            try:
+                decoded = decoder.decode(data, final=False)
+            except UnicodeDecodeError:
+                return False
+            controls = sum(
+                1 for character in decoded
+                if ord(character) < 32 and character not in "\t\n\r\f"
+            )
+            allowed_controls = max(4, int(len(decoded) * 0.005))
+            return controls <= allowed_controls
 
+        # Most ordinary text files finish here without an archive scan.
+        if acceptable_text(sample):
+            return True
+
+        # A short text file followed by a binary ZIP tail may include that tail
+        # in the first sample. Validate the archive and retry against only the
+        # leading text segment before rejecting the format.
+        appended_zip = FileDetector.find_appended_zip_bounds(file_path)
+        if appended_zip is None or appended_zip[0] <= 0:
+            return False
         try:
-            decoded = decoder.decode(sample, final=False)
-        except UnicodeDecodeError:
+            with file_path.open("rb") as file:
+                sample = file.read(min(8192, appended_zip[0]))
+        except OSError:
             return False
-
-        # Text can legitimately contain forensic control indicators such as
-        # ESC or an isolated NUL. Keep those bytes visible to the document
-        # analyser, but reject binary-looking samples with a high control rate.
-        controls = sum(
-            1 for character in decoded
-            if ord(character) < 32 and character not in "\t\n\r\f"
-        )
-        allowed_controls = max(4, int(len(decoded) * 0.005))
-        if controls > allowed_controls:
-            return False
-
-        return True
+        return acceptable_text(sample)
 
     def detect(self, file_path: Path) -> str:
         """Return a supported format based on validated file content."""
@@ -290,7 +424,7 @@ class FileDetector:
             return "jpeg"
         if header.startswith(b"BM") and self.is_bmp_file(file_path):
             return "bmp"
-        if header.startswith(b"PK") and self.is_zip_package(file_path):
+        if header[:4] in {b"PK\x03\x04", b"PK\x05\x06"} and self.is_zip_package(file_path):
             return "docx" if self.is_docx_package(file_path) else "zip"
 
         # A text file may legitimately begin with BM or PK. Signature prefixes

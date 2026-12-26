@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import struct
 
 import numpy as np
 from PIL import Image, UnidentifiedImageError
@@ -18,6 +19,8 @@ class ImagePayloadProcessor:
 
     SUPPORTED_FORMATS = {"png", "bmp"}
     MAX_IMAGE_PIXELS = ImageCapacityAnalyzer.MAX_IMAGE_PIXELS
+    IMAGE_V4_BOOTSTRAP_MAGIC = b"\x9d\xa7\x01\xe4\xd6\x82\xb5\x3c"
+    IMAGE_V4_BOOTSTRAP = struct.Struct(">8sI16s12s")
 
     @classmethod
     def _load_pixels(
@@ -259,53 +262,83 @@ class ImagePayloadProcessor:
                 payload_path.name
             )
 
-            prefix_size = (
-                PayloadCodec.HEADER.size
-                + len(encoded_filename)
-                + PayloadCrypto.BOOTSTRAP_SIZE
-            )
-
-            if prefix_size > len(package):
-                raise ValueError(
-                    "Encrypted image payload header is incomplete."
+            if envelope_info["version"] == PayloadCrypto.IMAGE_VERSION:
+                # Version 4 replaces the visible sequential payload/encryption
+                # headers with a compact locator. The outer package prefix and
+                # encrypted body are then spread over individual channel LSBs.
+                outer_prefix_size = PayloadCodec.HEADER.size + len(encoded_filename)
+                encrypted_body = payload_bytes[PayloadCrypto.BOOTSTRAP_SIZE:]
+                preamble = cls.IMAGE_V4_BOOTSTRAP.pack(
+                    cls.IMAGE_V4_BOOTSTRAP_MAGIC,
+                    envelope_info["ciphertext_size"],
+                    envelope_info["salt"],
+                    envelope_info["nonce"],
                 )
-
-            prefix = package[:prefix_size]
-            encrypted_body = package[prefix_size:]
-
-            prefix_bits = cls._bytes_to_bits(prefix)
-            body_bits = cls._bytes_to_bits(encrypted_body)
-
-            available_channels = rgb_values.size - prefix_bits.size
-            block_count = available_channels // 8
-
-            if encrypted_body and len(encrypted_body) > block_count:
-                raise ValueError(
-                    "Insufficient image capacity for pseudorandom "
-                    "encrypted payload placement."
+                hidden_bytes = package[:outer_prefix_size] + encrypted_body
+                preamble_bits = cls._bytes_to_bits(preamble)
+                hidden_bits = cls._bytes_to_bits(hidden_bytes)
+                available_channels = rgb_values.size - preamble_bits.size
+                if hidden_bits.size > available_channels:
+                    raise ValueError(
+                        "Insufficient image capacity for version 4 individual-channel placement."
+                    )
+                rgb_values[:preamble_bits.size] = (
+                    (rgb_values[:preamble_bits.size] & 0xFE) | preamble_bits
                 )
-
-            rgb_values[:prefix_bits.size] = (
-                (rgb_values[:prefix_bits.size] & 0xFE)
-                | prefix_bits
-            )
-
-            if encrypted_body:
                 placement_key = PayloadCrypto.derive_position_key(
                     placement_password,
                     envelope_info["salt"],
-                    envelope_info["version"],
+                    PayloadCrypto.IMAGE_VERSION,
+                )
+                positions = PayloadCrypto.csprng_sample_channel_positions(
+                    hidden_bits.size,
+                    available_channels,
+                    placement_key,
+                )
+                rgb_values[preamble_bits.size + positions] = (
+                    (rgb_values[preamble_bits.size + positions] & 0xFE) | hidden_bits
+                )
+            else:
+                # Versions 1-3 retain their original sequential bootstrap and
+                # keyed 8-channel-block placement for backward compatibility.
+                prefix_size = (
+                    PayloadCodec.HEADER.size
+                    + len(encoded_filename)
+                    + PayloadCrypto.BOOTSTRAP_SIZE
                 )
 
-                grouped_bits = body_bits.reshape(-1, 8)
-                indices = PayloadCrypto.position_indices(
-                    len(encrypted_body), block_count, placement_key,
-                    envelope_info["version"],
+                if prefix_size > len(package):
+                    raise ValueError("Encrypted image payload header is incomplete.")
+
+                prefix = package[:prefix_size]
+                encrypted_body = package[prefix_size:]
+                prefix_bits = cls._bytes_to_bits(prefix)
+                body_bits = cls._bytes_to_bits(encrypted_body)
+                available_channels = rgb_values.size - prefix_bits.size
+                block_count = available_channels // 8
+
+                if encrypted_body and len(encrypted_body) > block_count:
+                    raise ValueError("Insufficient image capacity for pseudorandom encrypted payload placement.")
+
+                rgb_values[:prefix_bits.size] = (
+                    (rgb_values[:prefix_bits.size] & 0xFE) | prefix_bits
                 )
-                channel_blocks = rgb_values[prefix_bits.size:prefix_bits.size + block_count * 8].reshape(block_count, 8)
-                selected_blocks = channel_blocks[indices]
-                selected_blocks = (selected_blocks & 0xFE) | grouped_bits
-                channel_blocks[indices] = selected_blocks
+
+                if encrypted_body:
+                    placement_key = PayloadCrypto.derive_position_key(
+                        placement_password,
+                        envelope_info["salt"],
+                        envelope_info["version"],
+                    )
+                    grouped_bits = body_bits.reshape(-1, 8)
+                    indices = PayloadCrypto.position_indices(
+                        len(encrypted_body), block_count, placement_key,
+                        envelope_info["version"],
+                    )
+                    channel_blocks = rgb_values[prefix_bits.size:prefix_bits.size + block_count * 8].reshape(block_count, 8)
+                    selected_blocks = channel_blocks[indices]
+                    selected_blocks = (selected_blocks & 0xFE) | grouped_bits
+                    channel_blocks[indices] = selected_blocks
 
         pixels[:, :, :3] = rgb_values.reshape(
             pixels.shape[0],
@@ -363,6 +396,71 @@ class ImagePayloadProcessor:
         output_dir = Path(output_dir)
 
         _, _, rgb_values = cls._load_pixels(carrier_path)
+
+        preamble_size = cls.IMAGE_V4_BOOTSTRAP.size
+        if rgb_values.size >= preamble_size * 8:
+            image_preamble = cls._read_lsb_bytes(rgb_values, preamble_size)
+        else:
+            image_preamble = b""
+
+        if image_preamble.startswith(cls.IMAGE_V4_BOOTSTRAP_MAGIC):
+            if placement_password is None:
+                raise PasswordRequiredError("This image contains a password-protected version 4 payload.")
+            try:
+                _magic, ciphertext_size, salt, nonce = cls.IMAGE_V4_BOOTSTRAP.unpack(image_preamble)
+            except struct.error:
+                raise ValueError("Version 4 image payload bootstrap is incomplete.") from None
+            if ciphertext_size < PayloadCrypto.TAG_SIZE or ciphertext_size > PayloadCrypto.MAX_PLAINTEXT_SIZE + PayloadCrypto.TAG_SIZE:
+                raise ValueError("Version 4 encrypted payload length is invalid.")
+            wrapper_filename = PayloadCrypto.WRAPPED_FILENAME.encode("utf-8")
+            outer_prefix_size = PayloadCodec.HEADER.size + len(wrapper_filename)
+            hidden_size = outer_prefix_size + ciphertext_size
+            preamble_bits = preamble_size * 8
+            available_channels = rgb_values.size - preamble_bits
+            required_bits = hidden_size * 8
+            if required_bits > available_channels:
+                raise ValueError("Image is too small for the declared version 4 payload.")
+            position_key = PayloadCrypto.derive_position_key(
+                placement_password, salt, PayloadCrypto.IMAGE_VERSION
+            )
+            positions = PayloadCrypto.csprng_sample_channel_positions(
+                required_bits, available_channels, position_key
+            )
+            hidden_bits = (rgb_values[preamble_bits + positions] & 1).astype(np.uint8)
+            hidden_bytes = np.packbits(hidden_bits, bitorder="big").tobytes()
+            outer_prefix = hidden_bytes[:outer_prefix_size]
+            encrypted_body = hidden_bytes[outer_prefix_size:]
+            try:
+                header_info = PayloadCodec.inspect_header(outer_prefix[:PayloadCodec.HEADER.size])
+                filename_bytes = outer_prefix[PayloadCodec.HEADER.size:]
+                if filename_bytes != wrapper_filename:
+                    raise ValueError("Encrypted wrapper filename did not match.")
+                if header_info["payload_size"] != PayloadCrypto.BOOTSTRAP_SIZE + ciphertext_size:
+                    raise ValueError("Encrypted payload length did not match its package header.")
+                encrypted_header = PayloadCrypto.HEADER.pack(
+                    PayloadCrypto.MAGIC,
+                    PayloadCrypto.IMAGE_VERSION,
+                    ciphertext_size,
+                    PayloadCrypto.MEMORY_COST_KIB,
+                    PayloadCrypto.ITERATIONS,
+                    PayloadCrypto.LANES,
+                    0,
+                )
+                encrypted_envelope = encrypted_header + salt + nonce + encrypted_body
+                package = outer_prefix + encrypted_envelope
+                recovered = PayloadCodec.decode(package)
+            except ValueError:
+                raise ValueError("Password is incorrect or image data was modified.") from None
+
+            output_dir.mkdir(parents=True, exist_ok=True)
+            output_path = output_dir / recovered["filename"]
+            if output_path.resolve().parent != output_dir.resolve():
+                raise ValueError("Recovered filename is not a safe output filename.")
+            if output_path.exists():
+                raise FileExistsError(f"Recovered file already exists: {output_path}")
+            with exclusive_binary_file(output_path) as output_file:
+                output_file.write(recovered["payload"])
+            return output_path
 
         header_size = PayloadCodec.HEADER.size
 

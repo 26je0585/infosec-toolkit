@@ -3,6 +3,7 @@ from __future__ import annotations
 import zipfile
 import zlib
 import xml.etree.ElementTree as ET
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,33 @@ class DocumentPayloadProcessor:
     MAX_DOCX_EXPANDED_SIZE = 250 * 1024 * 1024
     MAX_DOCUMENT_CARRIER_SIZE = 256 * 1024 * 1024
     MAX_DOCUMENT_PAYLOAD_SIZE = 128 * 1024 * 1024
+
+    @classmethod
+    def _pdf_limits(cls):
+        """Temporarily raise pypdf's declared-stream ceiling within our own cap.
+
+        pypdf 7.x defaults to 75,000,000 bytes for declared stream lengths.
+        Our attachment processor has a stricter file/carrier bound of its own,
+        and must be able to recover a package it successfully wrote above that
+        default. The override is scoped to PDF operations only; it does not
+        disable limits globally or permit unbounded decompression.
+        """
+        try:
+            from pypdf import apply_configuration
+        except ImportError:
+            # Older pypdf releases do not expose per-operation configuration.
+            # The package metadata requires the supported API; this fallback
+            # keeps imports usable for callers that vendor the processor.
+            return nullcontext()
+
+        attachment_limit = cls.MAX_DOCUMENT_PAYLOAD_SIZE + 4096
+        return apply_configuration(
+            maximum_declared_stream_length=attachment_limit,
+            array_based_stream_maximum_output_length=attachment_limit,
+            zlib_maximum_output_length=attachment_limit,
+            embedded_files_maximum_output_length=attachment_limit,
+            stream_decoding_work_maximum_length=attachment_limit * 3,
+        )
 
     @staticmethod
     def _validate_paths(
@@ -92,10 +120,11 @@ class DocumentPayloadProcessor:
         if Path(path).stat().st_size > DocumentPayloadProcessor.MAX_DOCUMENT_CARRIER_SIZE:
             raise ValueError("PDF carrier exceeds the 256 MB safety limit.")
         try:
-            reader = PdfReader(
-                str(path),
-                strict=True,
-            )
+            with DocumentPayloadProcessor._pdf_limits():
+                reader = PdfReader(
+                    str(path),
+                    strict=True,
+                )
         except Exception as error:
             raise ValueError(
                 f"Could not read PDF carrier: {error}"
@@ -194,6 +223,17 @@ class DocumentPayloadProcessor:
         payload_path: Path,
         output_path: Path,
     ) -> Path:
+        # Keep the pypdf override active for lazy stream parsing and writing.
+        with cls._pdf_limits():
+            return cls._embed_pdf_with_limits(carrier_path, payload_path, output_path)
+
+    @classmethod
+    def _embed_pdf_with_limits(
+        cls,
+        carrier_path: Path,
+        payload_path: Path,
+        output_path: Path,
+    ) -> Path:
         carrier_path = Path(carrier_path)
         payload_path = Path(payload_path)
         output_path = Path(output_path)
@@ -247,6 +287,17 @@ class DocumentPayloadProcessor:
 
     @classmethod
     def extract_pdf(
+        cls,
+        carrier_path: Path,
+        output_dir: Path,
+    ) -> Path:
+        # The reader lazily resolves attachment objects; hold the increased
+        # but bounded stream allowance for the full extraction operation.
+        with cls._pdf_limits():
+            return cls._extract_pdf_with_limits(carrier_path, output_dir)
+
+    @classmethod
+    def _extract_pdf_with_limits(
         cls,
         carrier_path: Path,
         output_dir: Path,

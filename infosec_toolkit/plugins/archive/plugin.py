@@ -7,9 +7,12 @@ import zipfile
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from ...core.file_detector import FileDetector
+from ...core.signature_scanner import EmbeddedSignatureScanner
+from ...core.nested_analysis import MAX_NESTED_IMAGE_BYTES, analyze_nested_image_bytes, looks_like_image_prefix
 from ...core.payload_codec import PayloadCodec
 from ...core.payload_workflow import embed_with_processor, extract_with_processor
 from ...core.plugin_interface import BasePlugin
@@ -93,9 +96,14 @@ class ZipArchivePlugin(BasePlugin):
     MAX_EXPANDED_SIZE = 512 * 1024 * 1024
     MAX_ENTRIES = 20_000
     MAX_REPORTED_ENTRIES = 1_000
-    MAX_NESTED_DEPTH = 3
+    MAX_NESTED_DEPTH = 5
     MAX_NESTED_ARCHIVE_BYTES = 16 * 1024 * 1024
     MAX_NESTED_TOTAL_BYTES = 64 * 1024 * 1024
+    MAX_NESTED_IMAGE_COUNT = 32
+    MAX_NESTED_IMAGE_TOTAL_BYTES = 32 * 1024 * 1024
+    MAX_MEMBER_SIGNATURE_BYTES = 8 * 1024 * 1024
+    MAX_MEMBER_SIGNATURE_TOTAL_BYTES = 64 * 1024 * 1024
+    MAX_MEMBER_SIGNATURE_COUNT = 128
 
     @property
     def name(self) -> str:
@@ -111,7 +119,15 @@ class ZipArchivePlugin(BasePlugin):
 
     def detect_format(self, carrier_path: Path) -> str | None:
         try:
-            if FileDetector.is_zip_package(Path(carrier_path)) and not FileDetector.is_docx_package(Path(carrier_path)):
+            path = Path(carrier_path)
+            # ZIP parsing is also used to discover valid archives appended to
+            # other carriers. That must not make this plugin claim the outer
+            # file. Only a leading ZIP signature identifies a ZIP carrier.
+            if not FileDetector.has_leading_zip_signature(path):
+                return None
+            if FileDetector.is_docx_package(path):
+                return None
+            if FileDetector.is_zip_package(path):
                 return "zip"
         except OSError:
             return None
@@ -195,30 +211,186 @@ class ZipArchivePlugin(BasePlugin):
         except (OSError, ValueError, struct.error):
             return {"unclaimed_byte_ranges": [], "prefix_data_bytes": None, "gap_detection_note": "Byte-range mapping was unavailable for this archive."}
 
-    def _nested_archives(self, archive: zipfile.ZipFile, parent: str = "", depth: int = 0, budget: list[int] | None = None) -> list[dict[str, Any]]:
-        if budget is None:
-            budget = [0]
-        if depth >= self.MAX_NESTED_DEPTH:
-            return []
+    def _scan_member_signatures(
+        self,
+        archive: zipfile.ZipFile,
+        info: zipfile.ZipInfo,
+        budget: dict[str, int | bool],
+    ) -> dict[str, Any]:
+        """Scan bounded member content for validated signatures beyond byte zero."""
+        if int(budget["count"]) >= self.MAX_MEMBER_SIGNATURE_COUNT:
+            budget["limited"] = True
+            return {"status": "skipped_member_count_limit"}
+        if info.file_size > self.MAX_MEMBER_SIGNATURE_BYTES:
+            budget["limited"] = True
+            return {
+                "status": "skipped_member_size_limit",
+                "declared_size_bytes": info.file_size,
+                "limit_bytes": self.MAX_MEMBER_SIGNATURE_BYTES,
+            }
+        if int(budget["bytes"]) + info.file_size > self.MAX_MEMBER_SIGNATURE_TOTAL_BYTES:
+            budget["limited"] = True
+            return {"status": "skipped_total_size_limit", "declared_size_bytes": info.file_size}
+        try:
+            with archive.open(info, "r") as member_stream:
+                content = member_stream.read(self.MAX_MEMBER_SIGNATURE_BYTES + 1)
+            if len(content) > self.MAX_MEMBER_SIGNATURE_BYTES:
+                budget["limited"] = True
+                return {"status": "skipped_member_size_limit", "actual_size_bytes": len(content)}
+            budget["bytes"] = int(budget["bytes"]) + len(content)
+            budget["count"] = int(budget["count"]) + 1
+            with TemporaryDirectory(prefix="infosec-zip-member-scan-") as temporary:
+                member_path = Path(temporary) / "member.bin"
+                member_path.write_bytes(content)
+                try:
+                    detected_format = FileDetector().detect(member_path)
+                except ValueError:
+                    detected_format = None
+                scan = EmbeddedSignatureScanner.scan(member_path, expected_format=detected_format)
+            matches = scan.get("matches", []) if isinstance(scan, dict) else []
+            return {
+                "status": "inspected",
+                "detected_format": detected_format,
+                "match_count": len(matches) if isinstance(matches, list) else 0,
+                "matches": matches[:50] if isinstance(matches, list) else [],
+                "scan_performed": bool(scan.get("performed", False)) if isinstance(scan, dict) else False,
+            }
+        except (KeyError, OSError, RuntimeError, zipfile.BadZipFile, NotImplementedError):
+            return {"status": "member_read_error"}
+
+    def _nested_images(
+        self,
+        archive: zipfile.ZipFile,
+        parent: str,
+        budget: dict[str, int | bool],
+    ) -> list[dict[str, Any]]:
+        """Analyse bounded image members without extracting to user paths."""
         findings: list[dict[str, Any]] = []
         for info in archive.infolist():
-            if info.is_dir() or info.flag_bits & 1 or info.file_size > self.MAX_NESTED_ARCHIVE_BYTES:
+            if info.is_dir():
                 continue
-            if not (info.filename.lower().endswith(".zip") or info.filename.lower().endswith(".jar")):
-                continue
-            if budget[0] + info.file_size > self.MAX_NESTED_TOTAL_BYTES:
-                findings.append({"path": f"{parent}{info.filename}", "status": "skipped_total_budget"})
+            if int(budget["count"]) >= self.MAX_NESTED_IMAGE_COUNT:
+                budget["limited"] = True
+                break
+            if info.flag_bits & 1:
+                # Do not attempt to decrypt an archive member just to inspect it.
+                if Path(info.filename).suffix.lower() in {".png", ".bmp", ".jpg", ".jpeg", ".gif", ".tif", ".tiff", ".webp"}:
+                    findings.append({"member": f"{parent}{info.filename}"[:500], "status": "skipped_encrypted"})
+                    budget["limited"] = True
                 continue
             try:
-                payload = archive.read(info)
+                with archive.open(info, "r") as member_stream:
+                    prefix = member_stream.read(16)
+                    if not looks_like_image_prefix(prefix):
+                        continue
+                    if info.file_size > MAX_NESTED_IMAGE_BYTES:
+                        findings.append({"member": f"{parent}{info.filename}"[:500], "status": "skipped_member_size_limit", "size_bytes": info.file_size, "limit_bytes": MAX_NESTED_IMAGE_BYTES})
+                        budget["limited"] = True
+                        continue
+                    if int(budget["bytes"]) + info.file_size > self.MAX_NESTED_IMAGE_TOTAL_BYTES:
+                        findings.append({"member": f"{parent}{info.filename}"[:500], "status": "skipped_total_size_limit", "size_bytes": info.file_size})
+                        budget["limited"] = True
+                        continue
+                    content = prefix + member_stream.read(MAX_NESTED_IMAGE_BYTES + 1 - len(prefix))
+                if len(content) > MAX_NESTED_IMAGE_BYTES:
+                    findings.append({"member": f"{parent}{info.filename}"[:500], "status": "skipped_member_size_limit", "size_bytes": len(content), "limit_bytes": MAX_NESTED_IMAGE_BYTES})
+                    budget["limited"] = True
+                    continue
+                budget["bytes"] = int(budget["bytes"]) + len(content)
+                budget["count"] = int(budget["count"]) + 1
+                result = analyze_nested_image_bytes(content, f"{parent}{info.filename}")
+                if result is not None:
+                    findings.append(result)
+            except (KeyError, OSError, RuntimeError, zipfile.BadZipFile, NotImplementedError):
+                findings.append({"member": f"{parent}{info.filename}"[:500], "status": "member_read_error"})
+        return findings[:500]
+
+    def _nested_archives(
+        self,
+        archive: zipfile.ZipFile,
+        parent: str = "",
+        depth: int = 0,
+        budget: list[int] | None = None,
+        image_findings: list[dict[str, Any]] | None = None,
+        image_budget: dict[str, int | bool] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Inspect nested ZIP/JARs by content under explicit depth/byte budgets."""
+        if budget is None:
+            budget = [0]
+        if image_findings is None:
+            image_findings = []
+        if image_budget is None:
+            image_budget = {"count": 0, "bytes": 0, "limited": False}
+
+        image_findings.extend(self._nested_images(archive, parent, image_budget))
+        findings: list[dict[str, Any]] = []
+        for info in archive.infolist():
+            if info.is_dir():
+                continue
+            is_named_archive = info.filename.lower().endswith((".zip", ".jar"))
+            if info.flag_bits & 1:
+                if is_named_archive:
+                    findings.append({"path": f"{parent}{info.filename}", "depth": depth + 1, "status": "skipped_encrypted"})
+                continue
+            try:
+                with archive.open(info, "r") as member_stream:
+                    prefix = member_stream.read(4)
+                looks_like_zip = prefix in {b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"}
+            except (OSError, RuntimeError, zipfile.BadZipFile, NotImplementedError):
+                if is_named_archive:
+                    findings.append({"path": f"{parent}{info.filename}", "status": "member_read_error"})
+                continue
+            if not (is_named_archive or looks_like_zip):
+                continue
+            path_name = f"{parent}{info.filename}"
+            if info.file_size > self.MAX_NESTED_ARCHIVE_BYTES:
+                findings.append({"path": path_name, "depth": depth + 1, "status": "skipped_member_size_limit", "size_bytes": info.file_size, "limit_bytes": self.MAX_NESTED_ARCHIVE_BYTES})
+                continue
+            if budget[0] + info.file_size > self.MAX_NESTED_TOTAL_BYTES:
+                findings.append({"path": path_name, "depth": depth + 1, "status": "skipped_total_budget", "size_bytes": info.file_size})
+                continue
+            try:
+                with archive.open(info, "r") as member_stream:
+                    payload = member_stream.read(self.MAX_NESTED_ARCHIVE_BYTES + 1)
+                if len(payload) > self.MAX_NESTED_ARCHIVE_BYTES:
+                    findings.append({"path": path_name, "depth": depth + 1, "status": "skipped_member_size_limit", "size_bytes": len(payload)})
+                    continue
                 budget[0] += len(payload)
                 with zipfile.ZipFile(io.BytesIO(payload), "r") as nested:
                     nested_infos = nested.infolist()
-                    findings.append({"path": f"{parent}{info.filename}", "depth": depth + 1, "member_count": len(nested_infos), "member_names": [item.filename[:300] for item in nested_infos[:100]], "status": "inspected"})
-                    if depth + 1 < self.MAX_NESTED_DEPTH:
-                        findings.extend(self._nested_archives(nested, f"{parent}{info.filename}!/", depth + 1, budget))
+                    nested_entry = {
+                        "path": path_name,
+                        "depth": depth + 1,
+                        "member_count": len(nested_infos),
+                        "member_names": [item.filename[:300] for item in nested_infos[:100]],
+                        "status": "inspected",
+                    }
+                    findings.append(nested_entry)
+                    if depth + 1 >= self.MAX_NESTED_DEPTH:
+                        has_deeper_archive = False
+                        for child in nested_infos:
+                            if child.is_dir():
+                                continue
+                            if child.filename.lower().endswith((".zip", ".jar")):
+                                has_deeper_archive = True
+                                break
+                            if child.flag_bits & 1:
+                                continue
+                            try:
+                                with nested.open(child, "r") as child_stream:
+                                    child_prefix = child_stream.read(4)
+                                if child_prefix in {b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"}:
+                                    has_deeper_archive = True
+                                    break
+                            except (OSError, RuntimeError, zipfile.BadZipFile, NotImplementedError):
+                                continue
+                        if has_deeper_archive:
+                            findings.append({"path": path_name, "depth": depth + 1, "status": "skipped_depth_limit"})
+                    else:
+                        findings.extend(self._nested_archives(nested, f"{path_name}!/", depth + 1, budget, image_findings, image_budget))
             except (zipfile.BadZipFile, OSError, RuntimeError, NotImplementedError):
-                findings.append({"path": f"{parent}{info.filename}", "status": "not_readable_or_unsupported"})
+                if looks_like_zip or is_named_archive:
+                    findings.append({"path": path_name, "depth": depth + 1, "status": "not_readable_or_unsupported"})
         return findings[:500]
 
     @staticmethod
@@ -330,6 +502,7 @@ class ZipArchivePlugin(BasePlugin):
                 future_timestamps: list[dict[str, Any]] = []
                 high_ratios: list[dict[str, Any]] = []
                 symlinks: list[str] = []
+                member_signature_budget: dict[str, int | bool] = {"count": 0, "bytes": 0, "limited": False}
                 for item in entries[: self.MAX_REPORTED_ENTRIES]:
                     name_flags = self._name_findings(item.filename)
                     record = {
@@ -353,8 +526,17 @@ class ZipArchivePlugin(BasePlugin):
                                 signature_types = self._member_signatures(member_stream.read(64))
                             record["signature_scan_status"] = "inspected"
                             record["detected_header_types"] = signature_types
-                            if signature_types:
-                                embedded_signature_findings.append({"name": item.filename[:500], "types": signature_types})
+                            member_scan = self._scan_member_signatures(archive, item, member_signature_budget)
+                            record["embedded_signature_scan"] = member_scan
+                            embedded_matches = member_scan.get("matches", []) if isinstance(member_scan, dict) else []
+                            if signature_types or embedded_matches:
+                                combined_types = sorted(set(signature_types + [str(match.get("signature")) for match in embedded_matches if isinstance(match, dict)]))
+                                embedded_signature_findings.append({
+                                    "name": item.filename[:500],
+                                    "types": combined_types,
+                                    "matches": embedded_matches[:50],
+                                    "scan_status": member_scan.get("status"),
+                                })
                         except (OSError, RuntimeError, zipfile.BadZipFile, NotImplementedError):
                             record["signature_scan_status"] = "inspection_error"
                     member_records.append(record)
@@ -379,7 +561,13 @@ class ZipArchivePlugin(BasePlugin):
                 logical_end = FileDetector.find_zip_logical_end(carrier_path)
                 trailing_bytes = max(0, file_size - logical_end) if logical_end is not None else None
                 range_report = self._unclaimed_ranges(carrier_path, archive)
-                nested = self._nested_archives(archive)
+                nested_image_findings: list[dict[str, Any]] = []
+                nested_image_budget: dict[str, int | bool] = {"count": 0, "bytes": 0, "limited": False}
+                nested = self._nested_archives(
+                    archive,
+                    image_findings=nested_image_findings,
+                    image_budget=nested_image_budget,
+                )
                 return {
                     "file_name": carrier_path.name,
                     "format": "zip",
@@ -404,14 +592,22 @@ class ZipArchivePlugin(BasePlugin):
                         "local_header_consistency": local_headers,
                         "trailing_bytes_after_eocd": trailing_bytes,
                         "nested_archive_findings": nested,
+                        "nested_image_findings": nested_image_findings[:500],
+                        "nested_image_analysis_limited": bool(nested_image_budget["limited"]),
+                        "nested_image_analysis_count": int(nested_image_budget["count"]),
                         "embedded_signature_findings": embedded_signature_findings,
+                        "member_signature_scan_count": int(member_signature_budget["count"]),
+                        "member_signature_scan_bytes": int(member_signature_budget["bytes"]),
+                        "member_signature_scan_limited": bool(member_signature_budget["limited"]),
                         "members": member_records,
                         **range_report,
                         "notes": [
                             "ZIP member inspection is bounded and does not extract files to disk.",
                             "Encrypted members are listed and excluded from CRC reads; analysis continues for the rest of the archive.",
                             "CRC checks detect accidental corruption but are not cryptographic authenticity checks.",
-                            "Nested archive inspection is bounded by depth, per-member size and aggregate byte budgets.",
+                            "Nested archive inspection is bounded by depth, per-member size and aggregate byte budgets; skipped entries are reported.",
+                            "Image members in the archive and inspected nested archives are analysed by the image plugin under per-image, count and aggregate-byte budgets; skipped candidates are reported.",
+                            "Other unencrypted archive members receive a bounded full-content embedded-signature scan; oversized members and budget skips are recorded.",
                         ],
                     },
                 }

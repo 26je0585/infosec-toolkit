@@ -52,7 +52,7 @@ def test_interleaved_image_toolkit_marker_reaches_compact_report(tmp_path: Path)
 def test_appended_png_zip_tail_reaches_compact_report(tmp_path: Path) -> None:
     carrier = tmp_path / "tail.png"
     Image.new("RGB", (24, 24), (10, 20, 30)).save(carrier)
-    carrier.write_bytes(carrier.read_bytes() + b"PK\x03\x04" + b"archive-tail")
+    _append_valid_zip(carrier)
 
     analysis = ImagePlugin().analyze(carrier)
     analysis["header_analysis"] = HeaderAnalyzer().analyze(carrier, "png")
@@ -65,8 +65,7 @@ def test_appended_png_zip_tail_reaches_compact_report(tmp_path: Path) -> None:
 def test_appended_wav_zip_tail_reaches_compact_report(tmp_path: Path) -> None:
     carrier = tmp_path / "tail.wav"
     _write_wav(carrier)
-    with carrier.open("ab") as output:
-        output.write(b"PK\x03\x04" + b"archive-tail")
+    _append_valid_zip(carrier)
 
     analysis = AudioPlugin().analyze(carrier)
     analysis["header_analysis"] = HeaderAnalyzer().analyze(carrier, "wav")
@@ -323,3 +322,507 @@ def test_document_metadata_and_whitespace_indicators_are_in_report() -> None:
     assert any(label == "Document metadata" and "Course notes" in value for label, value in report["summary"])
     assert any("trailing spaces or tabs" in message for _, message in report["review_points"])
     assert any("unusual whitespace" in message for _, message in report["review_points"])
+
+
+def _append_valid_zip(path: Path) -> bytes:
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("inside/readme.txt", "This is a real appended ZIP archive.")
+        archive.writestr("inside/data.bin", bytes(range(64)))
+    archive_bytes = buffer.getvalue()
+    with path.open("ab") as output:
+        output.write(archive_bytes)
+    return archive_bytes
+
+
+def test_valid_appended_zip_does_not_override_leading_carrier_plugin(tmp_path: Path) -> None:
+    import shutil
+    from infosec_toolkit.core.plugin_manager import PluginManager
+
+    cases: list[tuple[Path, str]] = []
+
+    png = tmp_path / "carrier.png"
+    Image.new("RGB", (32, 32), (20, 40, 60)).save(png)
+    cases.append((png, "png"))
+
+    bmp = tmp_path / "carrier.bmp"
+    Image.new("RGB", (32, 32), (20, 40, 60)).save(bmp)
+    cases.append((bmp, "bmp"))
+
+    wav = tmp_path / "carrier.wav"
+    _write_wav(wav, frames=2048, channels=1)
+    cases.append((wav, "wav"))
+
+    jpeg = tmp_path / "carrier.jpg"
+    Image.new("RGB", (32, 32), (20, 40, 60)).save(jpeg, quality=90)
+    cases.append((jpeg, "jpeg"))
+
+    mkv_source = Path(__file__).resolve().parents[1] / "samples" / "carriers" / "sample.mkv"
+    if mkv_source.exists():
+        mkv = tmp_path / "carrier.mkv"
+        shutil.copyfile(mkv_source, mkv)
+        cases.append((mkv, "mkv"))
+
+    for carrier, expected_format in cases:
+        _append_valid_zip(carrier)
+        plugin, detected = PluginManager().detect_file(carrier)
+        assert detected == expected_format, (carrier.name, plugin.name, detected)
+
+
+def test_real_appended_zip_is_reported_as_tail_not_selected_as_zip(tmp_path: Path) -> None:
+    from infosec_toolkit.core.plugin_manager import PluginManager
+
+    carrier = tmp_path / "carrier.png"
+    Image.new("RGB", (24, 24), (10, 20, 30)).save(carrier)
+    appended = _append_valid_zip(carrier)
+
+    plugin, detected = PluginManager().detect_file(carrier)
+    assert detected == "png"
+    assert plugin.name == "Image Plugin"
+
+    analysis = plugin.analyze(carrier)
+    analysis["header_analysis"] = HeaderAnalyzer().analyze(carrier, detected)
+    summary = build_compact_summary(analysis)
+    assert any(
+        level == "REVIEW" and "Appended data detected" in message
+        for level, message in summary["review_points"]
+    )
+    assert len(appended) > 22
+
+
+
+def test_clean_docx_and_zip_do_not_report_their_own_zip_headers(tmp_path: Path) -> None:
+    import zipfile
+    from infosec_toolkit.core.reporting import build_compact_summary
+    from infosec_toolkit.plugins.document.plugin import DocumentPlugin
+    from infosec_toolkit.plugins.archive.plugin import ZipArchivePlugin
+
+    docx_path = tmp_path / "ordinary.docx"
+    document = Document()
+    document.add_paragraph("A normal document with one paragraph.")
+    document.save(docx_path)
+    docx_analysis = DocumentPlugin().analyze(docx_path)
+    docx_analysis["header_analysis"] = HeaderAnalyzer().analyze(docx_path, "docx")
+    docx_summary = build_compact_summary(docx_analysis)
+    assert not any("ZIP local file header" in message for _, message in docx_summary["review_points"])
+
+    zip_path = tmp_path / "ordinary.zip"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("readme.txt", "A simple archive.")
+    zip_analysis = ZipArchivePlugin().analyze(zip_path)
+    zip_analysis["header_analysis"] = HeaderAnalyzer().analyze(zip_path, "zip")
+    zip_summary = build_compact_summary(zip_analysis)
+    assert not any("ZIP local file header" in message for _, message in zip_summary["review_points"])
+
+
+def test_random_jpeg_marker_bytes_are_not_reported_as_an_embedded_jpeg(tmp_path: Path) -> None:
+    from infosec_toolkit.core.signature_scanner import EmbeddedSignatureScanner
+
+    path = tmp_path / "random.bin"
+    path.write_bytes(b"ordinary prefix" + b"\xff\xd8\xff" + bytes(range(64)) * 8)
+    result = EmbeddedSignatureScanner.scan(path)
+    assert not any(item["signature"] == "JPEG image" for item in result["matches"])
+
+
+def test_pdf_reader_limits_allow_attachment_streams_above_75_million_bytes(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "source.pdf"
+    payload = tmp_path / "large-payload.bin"
+    embedded = tmp_path / "embedded.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    with pdf_path.open("wb") as stream:
+        writer.write(stream)
+
+    # Use deterministic high-entropy bytes so the PDF attachment stream remains
+    # above pypdf's historical 75,000,000-byte declared-stream default. A
+    # repetitive pattern compresses heavily and does not exercise that limit.
+    import hashlib
+    import random
+
+    size = 76_000_000
+    rng = random.Random(20261227)
+    expected_digest = hashlib.sha256()
+    with payload.open("wb") as stream:
+        remaining = size
+        while remaining:
+            chunk = rng.randbytes(min(1024 * 1024, remaining))
+            stream.write(chunk)
+            expected_digest.update(chunk)
+            remaining -= len(chunk)
+
+    DocumentPayloadProcessor.embed_pdf(pdf_path, payload, embedded)
+    recovered = DocumentPayloadProcessor.extract_pdf(embedded, tmp_path / "recovered-76m")
+    assert recovered.stat().st_size == size
+    recovered_digest = hashlib.sha256()
+    with recovered.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            recovered_digest.update(chunk)
+    assert recovered_digest.digest() == expected_digest.digest()
+
+
+def test_pdf_pypdf_configuration_exposes_our_bounded_attachment_limit() -> None:
+    import pypdf
+    if not hasattr(pypdf, "apply_configuration") or not hasattr(pypdf, "get_configuration"):
+        pytest.skip("Installed pypdf does not expose scoped configuration; project requirement is pypdf 7.4.2+.")
+
+    with DocumentPayloadProcessor._pdf_limits():
+        configuration = pypdf.get_configuration()
+        expected = DocumentPayloadProcessor.MAX_DOCUMENT_PAYLOAD_SIZE + 4096
+        assert configuration.maximum_declared_stream_length >= expected
+        assert configuration.embedded_files_maximum_output_length >= expected
+
+
+def test_zip_image_member_is_analysed_for_toolkit_lsb_payload(tmp_path: Path) -> None:
+    import zipfile
+
+    from infosec_toolkit.plugins.archive.plugin import ZipArchivePlugin
+
+    carrier = tmp_path / "ordinary.png"
+    payload = tmp_path / "inside.txt"
+    stego = tmp_path / "stego.png"
+    outer = tmp_path / "bundle.zip"
+    Image.new("RGB", (128, 128), (80, 100, 120)).save(carrier)
+    payload.write_text("nested steganography marker", encoding="utf-8")
+    ImagePayloadProcessor.embed(carrier, payload, stego)
+    with zipfile.ZipFile(outer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("assets/renamed.bin", stego.read_bytes())
+
+    analysis = ZipArchivePlugin().analyze(outer)
+    nested = analysis["archive"]["nested_image_findings"]
+    assert any(item.get("status") == "analysed" and item.get("toolkit_payload_marker_count", 0) > 0 for item in nested)
+    summary = build_compact_summary(analysis)
+    assert any(level == "REVIEW" and "archive image member" in message for level, message in summary["review_points"])
+
+
+def test_docx_media_image_is_analysed_for_toolkit_lsb_payload(tmp_path: Path) -> None:
+    import zipfile
+
+    from infosec_toolkit.plugins.document.plugin import DocumentPlugin
+
+    carrier = tmp_path / "ordinary.png"
+    payload = tmp_path / "inside.txt"
+    stego = tmp_path / "stego.png"
+    docx_path = tmp_path / "with-image.docx"
+    Image.new("RGB", (128, 128), (70, 90, 110)).save(carrier)
+    payload.write_text("nested DOCX image marker", encoding="utf-8")
+    ImagePayloadProcessor.embed(carrier, payload, stego)
+
+    document = Document()
+    document.add_paragraph("A normal document.")
+    base_docx = tmp_path / "base.docx"
+    document.save(base_docx)
+    with zipfile.ZipFile(base_docx, "r") as source, zipfile.ZipFile(docx_path, "w") as destination:
+        for item in source.infolist():
+            destination.writestr(item, source.read(item.filename))
+        destination.writestr("word/media/image99.bin", stego.read_bytes())
+
+    analysis = DocumentPlugin().analyze(docx_path)
+    nested = analysis["document"]["nested_image_analyses"]
+    assert any(item.get("status") == "analysed" and item.get("toolkit_payload_marker_count", 0) > 0 for item in nested)
+    summary = build_compact_summary(analysis)
+    assert any(level == "REVIEW" and "embedded image" in message for level, message in summary["review_points"])
+
+
+def test_report_surfaces_pdf_annotations_and_tiny_docx_text() -> None:
+    pdf_summary = build_compact_summary({
+        "format": "pdf",
+        "document": {
+            "annotation_count": 2,
+            "annotation_types": {"/Text": 1, "/Highlight": 1},
+            "tiny_text_size_operator_count": 1,
+        },
+    })
+    assert any("PDF contains 2 annotation" in message for _, message in pdf_summary["review_points"])
+    assert any("tiny-text" in message for level, message in pdf_summary["review_points"] if level == "REVIEW")
+
+    docx_summary = build_compact_summary({
+        "format": "docx",
+        "document": {"tiny_text_run_count_at_or_below_3pt": 3},
+    })
+    assert any(level == "REVIEW" and "3 DOCX text run" in message for level, message in docx_summary["review_points"])
+
+
+def test_report_reads_audio_autocorrelation_from_channel_root() -> None:
+    summary = build_compact_summary({
+        "format": "wav",
+        "signal_analysis": {
+            "channels": {
+                "channel_1": {
+                    "additional_forensics": {
+                        "windowed_noise_floor": {"windows": [{"start": 0.0}]},
+                        "phase_discontinuities": {"possible_reversals": [{"boundary_seconds": 1.0}]},
+                    },
+                    "autocorrelation": {"candidate_peaks": [{"lag_samples": 800}]},
+                }
+            }
+        },
+    })
+    indicator = next(message for level, message in summary["review_points"] if "Windowed signal indicators" in message)
+    assert "noise-floor windows: 1" in indicator
+    assert "phase/reversal candidates: 1" in indicator
+    assert "echo/repetition candidates: 1" in indicator
+
+
+def test_image_v4_uses_individual_channel_positions_and_round_trips(tmp_path: Path) -> None:
+    from infosec_toolkit.core.payload_crypto import PayloadCrypto
+    from infosec_toolkit.core.payload_codec import PayloadCodec
+    from infosec_toolkit.plugins.image.plugin import ImagePlugin
+
+    carrier = tmp_path / "carrier.png"
+    payload = tmp_path / "secret.txt"
+    embedded = tmp_path / "protected-v4.png"
+    password = "correct-horse-battery"
+    Image.new("RGB", (256, 256), (73, 101, 129)).save(carrier)
+    payload.write_bytes(b"version 4 channel-placement regression" * 12)
+
+    ImagePlugin().embed(carrier, payload, embedded, password=password)
+    _, _, rgb_values = ImagePayloadProcessor._load_pixels(embedded)
+    preamble = ImagePayloadProcessor._read_lsb_bytes(
+        rgb_values, ImagePayloadProcessor.IMAGE_V4_BOOTSTRAP.size
+    )
+    magic, ciphertext_size, salt, _nonce = ImagePayloadProcessor.IMAGE_V4_BOOTSTRAP.unpack(preamble)
+    assert magic == ImagePayloadProcessor.IMAGE_V4_BOOTSTRAP_MAGIC
+
+    hidden_bytes = (
+        PayloadCodec.HEADER.size
+        + len(PayloadCrypto.WRAPPED_FILENAME.encode("utf-8"))
+        + ciphertext_size
+    )
+    bit_count = hidden_bytes * 8
+    position_key = PayloadCrypto.derive_position_key(
+        password, salt, PayloadCrypto.IMAGE_VERSION
+    )
+    available_channels = rgb_values.size - ImagePayloadProcessor.IMAGE_V4_BOOTSTRAP.size * 8
+    positions = PayloadCrypto.csprng_sample_channel_positions(
+        bit_count, available_channels, position_key
+    )
+    assert len(positions) == bit_count
+    assert len(set(positions.tolist())) == bit_count
+    # The selected locations are individual channel bits, not one 8-channel
+    # group per byte as used by the legacy v1-v3 image transports.
+    assert len(set((positions // 8).tolist())) < bit_count
+
+    recovered = ImagePlugin().extract(
+        embedded, tmp_path / "recovered-v4", password=password
+    )
+    assert recovered.read_bytes() == payload.read_bytes()
+    with pytest.raises(ValueError, match="Password is incorrect or image data was modified"):
+        ImagePlugin().extract(
+            embedded, tmp_path / "wrong-password", password="not-the-right-password"
+        )
+
+
+@pytest.mark.parametrize("version", [1, 2, 3])
+def test_previous_image_transport_versions_remain_extractable(tmp_path: Path, version: int) -> None:
+    from infosec_toolkit.core.payload_codec import PayloadCodec
+    from infosec_toolkit.core.payload_workflow import extract_with_processor
+
+    carrier = tmp_path / f"carrier-v{version}.png"
+    payload = tmp_path / f"secret-v{version}.txt"
+    encrypted_wrapper = tmp_path / f"{PayloadCrypto.WRAPPED_FILENAME}"
+    embedded = tmp_path / f"legacy-protected-v{version}.png"
+    password = "correct-horse-battery"
+    Image.new("RGB", (256, 256), (60 + version, 90, 120)).save(carrier)
+    payload.write_bytes(f"legacy v{version} image envelope".encode("utf-8"))
+    package = PayloadCodec.encode(payload.name, payload.read_bytes())
+    encrypted_wrapper.write_bytes(PayloadCrypto.encrypt(package, password, version=version))
+
+    ImagePayloadProcessor.embed(
+        carrier, encrypted_wrapper, embedded, placement_password=password
+    )
+    recovered = extract_with_processor(
+        ImagePayloadProcessor,
+        embedded,
+        tmp_path / f"recovered-v{version}",
+        password,
+        keyed_image_placement=True,
+    )
+    assert recovered.read_bytes() == payload.read_bytes()
+
+
+def test_cli_reports_valid_appended_zip_without_plugin_collision(tmp_path: Path, capsys) -> None:
+    from infosec_toolkit.cli import main
+
+    carrier = tmp_path / "cli-carrier.png"
+    Image.new("RGB", (40, 40), (21, 42, 63)).save(carrier)
+    _append_valid_zip(carrier)
+
+    result = main(["analyze", str(carrier), "--no-exiftool"])
+    output = capsys.readouterr()
+
+    assert result == 0
+    assert "Selected plugin: Image Plugin" in output.out
+    assert "Appended data detected" in output.out
+    assert "More than one plugin recognized" not in output.err
+
+
+def test_pdf_attachment_image_is_analysed_for_toolkit_lsb_payload(tmp_path: Path) -> None:
+    from infosec_toolkit.plugins.document.plugin import DocumentPlugin
+
+    carrier = tmp_path / "carrier.png"
+    payload = tmp_path / "pdf-nested.txt"
+    stego = tmp_path / "stego.png"
+    pdf_path = tmp_path / "attachment-image.pdf"
+    Image.new("RGB", (128, 128), (45, 65, 85)).save(carrier)
+    payload.write_text("nested PDF image marker", encoding="utf-8")
+    ImagePayloadProcessor.embed(carrier, payload, stego)
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    writer.add_attachment("image-part.dat", stego.read_bytes())
+    with pdf_path.open("wb") as stream:
+        writer.write(stream)
+
+    analysis = DocumentPlugin().analyze(pdf_path)
+    attachment_items = [
+        item
+        for attachment in analysis["document"]["attachment_details"]
+        for item in attachment["items"]
+    ]
+    nested = [item["nested_image_analysis"] for item in attachment_items if "nested_image_analysis" in item]
+    assert any(item.get("status") == "analysed" and item.get("toolkit_payload_marker_count", 0) > 0 for item in nested)
+    summary = build_compact_summary(analysis)
+    assert any(level == "REVIEW" and "PDF attachment image" in message for level, message in summary["review_points"])
+
+
+def test_zip_member_full_scan_detects_embedded_png_beyond_prefix(tmp_path: Path) -> None:
+    import io
+    import zipfile
+
+    from infosec_toolkit.plugins.archive.plugin import ZipArchivePlugin
+
+    image_bytes = io.BytesIO()
+    Image.new("RGB", (20, 20), (15, 25, 35)).save(image_bytes, format="PNG")
+    carrier = tmp_path / "embedded-image.zip"
+    with zipfile.ZipFile(carrier, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("notes.txt", b"Ordinary text prefix\n" + image_bytes.getvalue() + b"\ntrailing text")
+
+    analysis = ZipArchivePlugin().analyze(carrier)
+    findings = analysis["archive"]["embedded_signature_findings"]
+    assert any(
+        item.get("name") == "notes.txt"
+        and any(match.get("signature") == "PNG image" and match.get("offset_bytes", 0) > 0 for match in item.get("matches", []))
+        for item in findings
+    )
+    summary = build_compact_summary(analysis)
+    assert any(level == "REVIEW" and "validated embedded file-signature" in message for level, message in summary["review_points"])
+
+
+def test_docx_with_real_appended_zip_remains_docx_and_round_trips(tmp_path: Path) -> None:
+    from infosec_toolkit.core.file_detector import FileDetector
+    from infosec_toolkit.core.plugin_manager import PluginManager
+    from infosec_toolkit.plugins.document.plugin import DocumentPlugin
+
+    carrier = tmp_path / "word-with-zip-tail.docx"
+    payload = tmp_path / "payload.txt"
+    embedded = tmp_path / "embedded.docx"
+    document = Document()
+    document.add_paragraph("The leading ZIP package is a Word document.")
+    document.save(carrier)
+    appended_bytes = _append_valid_zip(carrier)
+    payload.write_text("DOCX survives a valid appended ZIP.", encoding="utf-8")
+
+    assert FileDetector.is_docx_package(carrier)
+    plugin, detected = PluginManager().detect_file(carrier)
+    assert plugin.name == "Document Plugin"
+    assert detected == "docx"
+    analysis = DocumentPlugin().analyze(carrier)
+    assert analysis["format"] == "docx"
+    header = HeaderAnalyzer().analyze(carrier, "docx")
+    assert header["appended_data"]["detected"] is True
+    assert header["appended_data"]["appended_bytes"] == len(appended_bytes)
+
+    DocumentPayloadProcessor.embed_docx(carrier, payload, embedded)
+    recovered = DocumentPayloadProcessor.extract_docx(embedded, tmp_path / "recovered-docx-tail")
+    assert recovered.read_text(encoding="utf-8") == payload.read_text(encoding="utf-8")
+
+
+def test_txt_with_real_appended_zip_keeps_text_analysis_and_reports_tail(tmp_path: Path) -> None:
+    from infosec_toolkit.core.file_detector import FileDetector
+    from infosec_toolkit.core.plugin_manager import PluginManager
+    from infosec_toolkit.plugins.document.plugin import DocumentPlugin
+
+    carrier = tmp_path / "text-with-zip-tail.txt"
+    # Write exact bytes so Windows newline translation cannot change the expected count.
+    carrier.write_bytes(b"The leading section remains ordinary UTF-8 text.\n")
+    appended_bytes = _append_valid_zip(carrier)
+
+    assert FileDetector.find_appended_zip_bounds(carrier) is not None
+    plugin, detected = PluginManager().detect_file(carrier)
+    assert plugin.name == "Document Plugin"
+    assert detected == "txt"
+    analysis = DocumentPlugin().analyze(carrier)
+    assert analysis["document"]["appended_zip_detected"] is True
+    assert analysis["document"]["appended_zip_end_offset"] == carrier.stat().st_size
+    assert analysis["document"]["text_analysis"]["character_count"] == len(
+        "The leading section remains ordinary UTF-8 text.\n"
+    )
+    summary = build_compact_summary(analysis)
+    assert any(level == "REVIEW" and "ZIP archive is appended" in message for level, message in summary["review_points"])
+    assert appended_bytes
+
+
+def test_pdf_with_real_appended_zip_stays_pdf_and_reports_tail(tmp_path: Path) -> None:
+    from infosec_toolkit.core.plugin_manager import PluginManager
+    from infosec_toolkit.plugins.document.plugin import DocumentPlugin
+
+    carrier = tmp_path / "pdf-with-zip-tail.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    with carrier.open("wb") as stream:
+        writer.write(stream)
+    appended_bytes = _append_valid_zip(carrier)
+
+    plugin, detected = PluginManager().detect_file(carrier)
+    assert plugin.name == "Document Plugin"
+    assert detected == "pdf"
+    analysis = DocumentPlugin().analyze(carrier)
+    analysis["header_analysis"] = HeaderAnalyzer().analyze(carrier, "pdf")
+    summary = build_compact_summary(analysis)
+    assert any(level == "REVIEW" and "Appended data detected" in message for level, message in summary["review_points"])
+    assert analysis["header_analysis"]["appended_data"]["appended_bytes"] == len(appended_bytes)
+
+
+def test_zip_carrier_with_second_valid_zip_tail_analyses_leading_archive(tmp_path: Path) -> None:
+    import zipfile
+
+    from infosec_toolkit.core.plugin_manager import PluginManager
+    from infosec_toolkit.plugins.archive.plugin import ZipArchivePlugin
+
+    carrier = tmp_path / "zip-with-another-zip-tail.zip"
+    with zipfile.ZipFile(carrier, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("primary.txt", "This is the leading archive.")
+    appended_bytes = _append_valid_zip(carrier)
+
+    plugin, detected = PluginManager().detect_file(carrier)
+    assert plugin.name == "ZIP Archive Plugin"
+    assert detected == "zip"
+    analysis = ZipArchivePlugin().analyze(carrier)
+    assert [item["name"] for item in analysis["archive"]["members"]] == ["primary.txt"]
+    assert analysis["archive"]["trailing_bytes_after_eocd"] == len(appended_bytes)
+
+
+def test_nested_archive_depth_limit_is_visible_in_default_report(tmp_path: Path) -> None:
+    import io
+    import zipfile
+
+    from infosec_toolkit.plugins.archive.plugin import ZipArchivePlugin
+
+    nested_bytes = b"end of nested archive chain"
+    for depth in range(6):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED) as archive:
+            archive.writestr(f"level-{depth + 1}.zip", nested_bytes)
+        nested_bytes = buffer.getvalue()
+
+    carrier = tmp_path / "deeply-nested.zip"
+    with zipfile.ZipFile(carrier, "w", compression=zipfile.ZIP_STORED) as outer:
+        outer.writestr("level-0.zip", nested_bytes)
+
+    analysis = ZipArchivePlugin().analyze(carrier)
+    nested_findings = analysis["archive"]["nested_archive_findings"]
+    assert any(item.get("status") == "skipped_depth_limit" for item in nested_findings)
+    summary = build_compact_summary(analysis)
+    assert any(level == "INFO" and "depth" in message.lower() for level, message in summary["review_points"])
