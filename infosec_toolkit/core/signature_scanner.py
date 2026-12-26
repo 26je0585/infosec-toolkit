@@ -33,17 +33,6 @@ class EmbeddedSignatureScanner:
     def scan(cls, file_path: Path, expected_format: str | None = None) -> dict[str, Any]:
         file_path = Path(file_path)
         file_size = file_path.stat().st_size
-        if expected_format == "docx":
-            return {
-                "performed": False,
-                "matches": [],
-                "match_count": 0,
-                "note": (
-                    "Raw signature scanning is skipped for DOCX because it is a ZIP package; "
-                    "internal ZIP member headers are expected. The document plugin inspects "
-                    "embedded objects and the header analyzer checks the ZIP end record."
-                ),
-            }
         if file_size > cls.MAX_SCAN_BYTES:
             return {
                 "performed": False,

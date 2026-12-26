@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import wave
+import struct
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +52,38 @@ class AudioPlugin(BasePlugin):
         raise ValueError("Unsupported PCM sample width.")
 
     @staticmethod
+    def _lsb_stream_scan(raw_channel_bytes: np.ndarray) -> dict[str, Any]:
+        """Scan a bounded packed audio LSB stream for readable text/signatures."""
+        low_bytes = np.asarray(raw_channel_bytes, dtype=np.uint8)
+        scan_limit = min(int(low_bytes.size), 2_000_000)
+        bits = (low_bytes[:scan_limit] & 1).astype(np.uint8)
+        packed = np.packbits(bits, bitorder="big").tobytes()
+        import re
+
+        printable = [match.group(0)[:160].decode("ascii", "replace")
+                     for match in re.finditer(rb"[ -~]{8,}", packed)]
+        signatures = {
+            "PDF": b"%PDF-",
+            "ZIP": b"PK\x03\x04",
+            "PNG": b"\x89PNG\r\n\x1a\n",
+            "JPEG": b"\xff\xd8\xff",
+            "ELF": b"\x7fELF",
+        }
+        matches: list[dict[str, Any]] = []
+        for label, marker in signatures.items():
+            offset = packed.find(marker)
+            if offset >= 0:
+                matches.append({"signature": label, "packed_byte_offset": offset})
+        return {
+            "sample_bits_scanned": scan_limit,
+            "packed_bytes_scanned": len(packed),
+            "printable_runs": printable[:20],
+            "signature_matches": matches,
+            "truncated_scan": int(low_bytes.size) > scan_limit,
+            "note": "LSB stream matches are heuristic indicators and may occur naturally.",
+        }
+
+    @staticmethod
     def _lsb_analysis(raw_channel_bytes: np.ndarray) -> dict[str, Any]:
         """Inspect the actual least-significant bit of each little-endian sample."""
         low_bytes = np.asarray(raw_channel_bytes, dtype=np.uint8)
@@ -73,52 +106,151 @@ class AudioPlugin(BasePlugin):
 
     @staticmethod
     def _autocorrelation_indicators(samples: np.ndarray, sample_rate_hz: int) -> dict[str, Any]:
-        """Find broad repeated-signal peaks without claiming echo detection certainty."""
+        """Search original-rate windows for short and longer repeated-signal lags."""
         values = np.asarray(samples, dtype=np.float64)
         if values.size < 64 or not np.any(values):
             return {
-                "method": "FFT-based normalized autocorrelation",
+                "method": "windowed FFT-based normalized autocorrelation",
                 "possible_repetition_lag_ms": None,
                 "normalized_peak": None,
+                "window_count": 0,
                 "note": "Not enough non-silent samples for a stable estimate.",
             }
-        if values.size > 32768:
-            indices = np.linspace(0, values.size - 1, 32768, dtype=np.int64)
-            values = values[indices]
-            effective_rate = sample_rate_hz * (values.size / samples.size)
-        else:
-            effective_rate = float(sample_rate_hz)
-        values -= float(np.mean(values))
-        if float(np.std(values)) == 0:
-            return {
-                "method": "FFT-based normalized autocorrelation",
-                "possible_repetition_lag_ms": None,
-                "normalized_peak": None,
-                "note": "Signal is constant; no repetition estimate is available.",
-            }
-        fft_size = 1 << (2 * values.size - 1).bit_length()
-        spectrum = np.fft.rfft(values, n=fft_size)
-        autocorrelation = np.fft.irfft(spectrum * np.conjugate(spectrum), n=fft_size)[: values.size]
-        if autocorrelation[0] <= 0:
-            peak_value = None
-            peak_lag = None
-        else:
-            normalized = autocorrelation / autocorrelation[0]
-            minimum_lag = max(1, int(effective_rate * 0.02))
-            maximum_lag = min(values.size - 1, int(effective_rate * 0.5))
+
+        window_size = min(values.size, max(256, min(int(sample_rate_hz * 1.25), 262_144)))
+        if window_size < max(64, int(sample_rate_hz * 0.05)):
+            window_size = values.size
+        hop = max(window_size, int(sample_rate_hz * 0.75))
+        starts = list(range(0, max(1, values.size - window_size + 1), hop))
+        if not starts:
+            starts = [0]
+        if len(starts) > 40:
+            selection = np.linspace(0, len(starts) - 1, 40, dtype=np.int64)
+            starts = [starts[int(index)] for index in selection]
+
+        minimum_lag = max(1, int(round(sample_rate_hz * 0.0005)))
+        best_peak: float | None = None
+        best_lag: int | None = None
+        best_time: float | None = None
+        candidates: list[dict[str, float]] = []
+        for start in starts:
+            segment = values[start:start + window_size]
+            if segment.size < 64:
+                continue
+            segment = segment - float(np.mean(segment))
+            if float(np.std(segment)) == 0:
+                continue
+            fft_size = 1 << (2 * segment.size - 1).bit_length()
+            spectrum = np.fft.rfft(segment, n=fft_size)
+            correlation = np.fft.irfft(spectrum * np.conjugate(spectrum), n=fft_size)[:segment.size]
+            if correlation[0] <= 0:
+                continue
+            normalized = correlation / correlation[0]
+            maximum_lag = min(segment.size - 2, int(round(sample_rate_hz * 0.5)))
             if maximum_lag <= minimum_lag:
-                peak_value = None
-                peak_lag = None
-            else:
-                segment = normalized[minimum_lag : maximum_lag + 1]
-                position = int(np.argmax(segment))
-                peak_lag = minimum_lag + position
-                peak_value = float(segment[position])
+                continue
+            search = normalized[minimum_lag:maximum_lag + 1]
+            local_peaks = np.flatnonzero(
+                (search[1:-1] >= search[:-2]) & (search[1:-1] > search[2:])
+            ) + 1
+            if local_peaks.size == 0:
+                local_peaks = np.array([int(np.argmax(search))], dtype=np.int64)
+            ranked = sorted(local_peaks.tolist(), key=lambda index: float(search[index]), reverse=True)[:5]
+            for peak_index in ranked:
+                peak_value = float(search[peak_index])
+                lag = minimum_lag + int(peak_index)
+                candidates.append({
+                    "lag_ms": round(lag / sample_rate_hz * 1000, 4),
+                    "normalized_peak": round(peak_value, 7),
+                    "window_start_seconds": round(start / sample_rate_hz, 4),
+                })
+                if best_peak is None or peak_value > best_peak:
+                    best_peak = peak_value
+                    best_lag = lag
+                    best_time = start / sample_rate_hz
+
+        candidates.sort(key=lambda item: item["normalized_peak"], reverse=True)
         return {
-            "method": "FFT-based normalized autocorrelation",
-            "possible_repetition_lag_ms": round(peak_lag / effective_rate * 1000, 3) if peak_lag else None,
-            "normalized_peak": round(peak_value, 7) if peak_value is not None else None,
-            "note": "Periodic music, speech and environmental sounds can produce peaks. This is an indicator, not proof of an echo or hidden message.",
+            "method": "windowed FFT-based normalized autocorrelation at original sample rate",
+            "search_lag_range_ms": [round(minimum_lag / sample_rate_hz * 1000, 4), 500.0],
+            "possible_repetition_lag_ms": round(best_lag / sample_rate_hz * 1000, 4) if best_lag else None,
+            "normalized_peak": round(best_peak, 7) if best_peak is not None else None,
+            "window_start_seconds": round(best_time, 4) if best_time is not None else None,
+            "window_count": len(starts),
+            "candidate_peaks": candidates[:20],
+            "note": "Autocorrelation finds repeated structure, including echoes and musical periodicity. A peak is an indicator, not proof of an echo or hidden data.",
+        }
+
+    @staticmethod
+    def _riff_chunk_analysis(carrier_path: Path) -> dict[str, Any]:
+        """List RIFF chunks and decode common LIST/INFO and Broadcast-WAV fields."""
+        chunks: list[dict[str, Any]] = []
+        info: dict[str, str] = {}
+        broadcast: dict[str, Any] = {}
+        unknown: list[str] = []
+        file_size = carrier_path.stat().st_size
+        with carrier_path.open("rb") as stream:
+            header = stream.read(12)
+            if len(header) != 12 or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+                return {"checked": False, "note": "Not a RIFF/WAVE container."}
+            declared_end = min(file_size, int.from_bytes(header[4:8], "little") + 8)
+            known = {b"fmt ", b"data", b"LIST", b"bext", b"fact", b"cue ", b"smpl", b"JUNK", b"PAD "}
+            offset = 12
+            while offset + 8 <= declared_end and len(chunks) < 10_000:
+                stream.seek(offset)
+                chunk_header = stream.read(8)
+                if len(chunk_header) < 8:
+                    break
+                chunk_id = chunk_header[:4]
+                size = int.from_bytes(chunk_header[4:8], "little")
+                data_offset = offset + 8
+                chunk_end = data_offset + size
+                if chunk_end > declared_end:
+                    chunks.append({"id": chunk_id.decode("ascii", "replace"), "size_bytes": size, "truncated": True})
+                    break
+                chunks.append({"id": chunk_id.decode("ascii", "replace"), "size_bytes": size, "offset_bytes": offset, "truncated": False})
+                if chunk_id not in known:
+                    unknown.append(chunk_id.decode("ascii", "replace"))
+                if chunk_id == b"LIST" and size <= 2 * 1024 * 1024:
+                    stream.seek(data_offset)
+                    payload = stream.read(size)
+                    if payload[:4] == b"INFO":
+                        cursor = 4
+                        while cursor + 8 <= len(payload):
+                            item_id = payload[cursor:cursor + 4]
+                            item_size = int.from_bytes(payload[cursor + 4:cursor + 8], "little")
+                            value_start = cursor + 8
+                            value_end = min(len(payload), value_start + item_size)
+                            value = payload[value_start:value_end].rstrip(b"\x00").decode("utf-8", "replace")
+                            info[item_id.decode("ascii", "replace")] = value[:2000]
+                            cursor = value_start + item_size + (item_size & 1)
+                elif chunk_id == b"bext" and size <= 1_000_000:
+                    stream.seek(data_offset)
+                    payload = stream.read(size)
+                    def field(start: int, end: int) -> str:
+                        return payload[start:min(end, len(payload))].split(b"\x00", 1)[0].decode("utf-8", "replace").strip()
+                    broadcast = {
+                        "description": field(0, 256),
+                        "originator": field(256, 288),
+                        "originator_reference": field(288, 320),
+                        "origination_date": field(320, 330),
+                        "origination_time": field(330, 338),
+                        "time_reference_low": int.from_bytes(payload[338:342], "little") if len(payload) >= 342 else None,
+                        "time_reference_high": int.from_bytes(payload[342:346], "little") if len(payload) >= 346 else None,
+                        "version": int.from_bytes(payload[346:348], "little") if len(payload) >= 348 else None,
+                    }
+                offset = chunk_end + (size & 1)
+        return {
+            "checked": True,
+            "chunks": chunks,
+            "chunk_count": len(chunks),
+            "list_info_metadata": info,
+            "broadcast_wave_metadata": broadcast,
+            "unknown_chunk_ids": sorted(set(unknown)),
+            "declared_riff_end_bytes": declared_end,
+            "actual_file_size_bytes": file_size,
+            "trailing_bytes_after_riff": max(0, file_size - declared_end),
+            "note": "Unknown RIFF chunks are listed but not executed or interpreted.",
         }
 
     @staticmethod
@@ -257,6 +389,7 @@ class AudioPlugin(BasePlugin):
             "frequency_band_energy_percent": {k: round(v, 5) for k, v in band_energy_percent.items()},
             "spectral_flatness": round(spectral_flatness, 8),
             "lsb_analysis": self._lsb_analysis(raw_sample_low_bytes),
+            "lsb_stream_scan": self._lsb_stream_scan(raw_sample_low_bytes),
             "additional_forensics": forensic,
             "autocorrelation": self._autocorrelation_indicators(samples, sample_rate_hz),
         }
@@ -267,6 +400,8 @@ class AudioPlugin(BasePlugin):
             raise FileNotFoundError(f"File not found: {carrier_path}")
         if not carrier_path.is_file():
             raise ValueError("The supplied path is not a file.")
+        if carrier_path.stat().st_size > AudioPayloadProcessor.MAX_WAV_SIZE_BYTES:
+            raise ValueError("WAV file exceeds the 256 MB analysis safety limit.")
         try:
             with wave.open(str(carrier_path), "rb") as audio_file:
                 channel_count = audio_file.getnchannels()
@@ -323,6 +458,7 @@ class AudioPlugin(BasePlugin):
             "format": "wav",
             "file_size_bytes": carrier_path.stat().st_size,
             "audio": {
+                "riff_container": self._riff_chunk_analysis(carrier_path),
                 "channel_count": channel_count,
                 "sample_width_bytes": sample_width_bytes,
                 "sample_width_bits": sample_width_bits,

@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from .safe_io import exclusive_binary_file, sanitize_terminal_text
+
 
 _LABEL_OVERRIDES = {
     "file_name": "File name",
@@ -24,7 +26,7 @@ def humanize(key: str) -> str:
         return _LABEL_OVERRIDES[key]
     value = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", key)
     value = value.replace("_", " ").replace("-", " ")
-    return value[:1].upper() + value[1:]
+    return sanitize_terminal_text(value[:1].upper() + value[1:])
 
 
 def _format_scalar(value: Any) -> str:
@@ -37,7 +39,7 @@ def _format_scalar(value: Any) -> str:
             return "Not available"
         return f"{value:,.6g}"
     if isinstance(value, (int, str)):
-        return f"{value:,}" if isinstance(value, int) else value
+        return f"{value:,}" if isinstance(value, int) else sanitize_terminal_text(value)
     return str(value)
 
 
@@ -45,7 +47,8 @@ def render_report(data: dict[str, Any], title: str = "FORENSIC ANALYSIS REPORT")
     """Render every report section clearly; large arrays remain in JSON export."""
     lines: list[str] = []
     width = 78
-    lines.extend(["=" * width, title.center(width), "=" * width, ""])
+    safe_title = sanitize_terminal_text(title)
+    lines.extend(["=" * width, safe_title.center(width), "=" * width, ""])
 
     def render_mapping(mapping: dict[str, Any], level: int = 0) -> None:
         indent = "  " * level
@@ -85,13 +88,15 @@ def render_report(data: dict[str, Any], title: str = "FORENSIC ANALYSIS REPORT")
 
 def write_json_report(data: dict[str, Any], path: Path) -> Path:
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8")
+    content = (json.dumps(data, indent=2, ensure_ascii=False, default=str) + "\n").encode("utf-8")
+    with exclusive_binary_file(path) as stream:
+        stream.write(content)
     return path
 
 
 def write_text_report(data: dict[str, Any], path: Path, title: str = "FORENSIC ANALYSIS REPORT") -> Path:
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render_report(data, title=title) + "\n", encoding="utf-8")
+    content = (render_report(data, title=title) + "\n").encode("utf-8")
+    with exclusive_binary_file(path) as stream:
+        stream.write(content)
     return path

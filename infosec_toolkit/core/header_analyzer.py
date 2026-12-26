@@ -131,70 +131,104 @@ class HeaderAnalyzer:
         return size_result, appended_result
 
 
-    def _check_pdf_end(self, file_path: Path) -> dict[str, Any]:
-        file_size = file_path.stat().st_size
-        tail_size = min(file_size, 1024 * 1024)
+    @staticmethod
+    def _count_non_whitespace_tail(file_path: Path, start_offset: int) -> int:
+        """Count through the last non-whitespace byte after a container marker."""
+        last_data_end = start_offset
         with file_path.open("rb") as stream:
-            stream.seek(file_size - tail_size)
-            tail = stream.read(tail_size)
+            stream.seek(start_offset)
+            absolute = start_offset
+            while True:
+                block = stream.read(64 * 1024)
+                if not block:
+                    break
+                for index in range(len(block) - 1, -1, -1):
+                    if block[index] not in b"\x00\t\n\r\x0c ":
+                        last_data_end = absolute + index + 1
+                        break
+                else:
+                    absolute += len(block)
+                    continue
+                absolute += len(block)
+        return max(0, last_data_end - start_offset)
+
+    def _find_last_marker(self, file_path: Path, marker: bytes) -> int | None:
+        file_size = file_path.stat().st_size
+        chunk_size = 1024 * 1024
+        overlap = len(marker) - 1
+        cursor = file_size
+        carry = b""
+        with file_path.open("rb") as stream:
+            while cursor > 0:
+                start = max(0, cursor - chunk_size)
+                stream.seek(start)
+                block = stream.read(cursor - start) + carry
+                position = block.rfind(marker)
+                if position >= 0:
+                    return start + position
+                if start == 0:
+                    break
+                carry = block[:overlap]
+                cursor = start
+        return None
+
+    def _check_pdf_end(self, file_path: Path) -> dict[str, Any]:
         marker = b"%%EOF"
-        position = tail.rfind(marker)
-        if position < 0:
+        position = self._find_last_marker(file_path, marker)
+        if position is None:
             return {
                 "checked": True,
                 "detected": None,
                 "appended_bytes": None,
-                "method": "PDF %%EOF marker",
-                "note": "No EOF marker was found in the final 1 MiB; file may be truncated or unusual.",
+                "method": "PDF %%EOF marker (whole-file reverse scan)",
+                "note": "No EOF marker was found; the file may be truncated or unusual.",
             }
-        after_marker = tail[position + len(marker):]
-        trailing = len(after_marker.rstrip(b"\x00\t\n\r\f "))
-        if trailing:
-            # Count bytes following the last non-whitespace byte, not whitespace padding.
-            last_data = len(after_marker.rstrip(b"\x00\t\n\r\f "))
-            appended_bytes = last_data
-        else:
-            appended_bytes = 0
-        return {
-            "checked": True,
-            "detected": appended_bytes > 0,
-            "appended_bytes": appended_bytes,
-            "method": "PDF %%EOF marker",
-            "note": "Non-whitespace bytes follow the final PDF EOF marker." if appended_bytes else "No non-whitespace bytes follow the final PDF EOF marker.",
-        }
-
-    def _check_docx_zip_end(self, file_path: Path) -> dict[str, Any]:
-        file_size = file_path.stat().st_size
-        tail_size = min(file_size, 65_557)
-        with file_path.open("rb") as stream:
-            stream.seek(file_size - tail_size)
-            tail = stream.read(tail_size)
-        eocd_signature = b"PK\x05\x06"
-        position = tail.rfind(eocd_signature)
-        if position < 0 or position + 22 > len(tail):
-            return {
-                "checked": False,
-                "detected": None,
-                "appended_bytes": None,
-                "method": "ZIP end-of-central-directory record",
-                "note": "Could not locate a complete ZIP end record.",
-            }
-        comment_length = int.from_bytes(tail[position + 20:position + 22], "little")
-        expected_end = position + 22 + comment_length
-        if expected_end > len(tail):
-            return {
-                "checked": False,
-                "detected": None,
-                "appended_bytes": None,
-                "method": "ZIP end-of-central-directory record",
-                "note": "ZIP end record comment is truncated.",
-            }
-        appended = len(tail) - expected_end
+        appended = self._count_non_whitespace_tail(file_path, position + len(marker))
         return {
             "checked": True,
             "detected": appended > 0,
             "appended_bytes": appended,
-            "method": "ZIP end-of-central-directory record",
+            "offset_bytes": position + len(marker),
+            "method": "PDF %%EOF marker (whole-file reverse scan)",
+            "note": "Non-whitespace bytes follow the final PDF EOF marker." if appended else "No non-whitespace bytes follow the final PDF EOF marker.",
+        }
+
+    def _check_jpeg_end(self, file_path: Path) -> dict[str, Any]:
+        marker = b"\xff\xd9"
+        position = self._find_last_marker(file_path, marker)
+        if position is None:
+            return {
+                "checked": True, "detected": None, "appended_bytes": None,
+                "method": "JPEG EOI marker", "note": "No JPEG end-of-image marker was found.",
+            }
+        appended = self._count_non_whitespace_tail(file_path, position + len(marker))
+        return {
+            "checked": True,
+            "detected": appended > 0,
+            "appended_bytes": appended,
+            "offset_bytes": position + len(marker),
+            "method": "JPEG EOI marker (whole-file reverse scan)",
+            "note": "Non-whitespace bytes follow the final JPEG EOI marker." if appended else "No non-whitespace bytes follow the JPEG EOI marker.",
+        }
+
+    def _check_docx_zip_end(self, file_path: Path) -> dict[str, Any]:
+        logical_end = FileDetector.find_zip_logical_end(file_path)
+        if logical_end is None:
+            return {
+                "checked": False,
+                "detected": None,
+                "appended_bytes": None,
+                "method": "ZIP end-of-central-directory record (whole-file reverse scan)",
+                "note": "Could not locate a complete ZIP end record.",
+            }
+        file_size = file_path.stat().st_size
+        appended = max(0, file_size - logical_end)
+        return {
+            "checked": True,
+            "detected": appended > 0,
+            "appended_bytes": appended,
+            "offset_bytes": logical_end,
+            "method": "ZIP end-of-central-directory record (whole-file reverse scan)",
             "note": "Bytes follow the ZIP end record." if appended else "No bytes follow the ZIP end record.",
         }
 
@@ -255,6 +289,12 @@ class HeaderAnalyzer:
             container_size_check, appended_data = self._check_declared_size(
                 file_path, file_format
             )
+        elif file_format == "jpeg":
+            container_size_check = {
+                "checked": False,
+                "note": "JPEG is a marker-based image stream without one fixed container-size field.",
+            }
+            appended_data = self._check_jpeg_end(file_path)
         elif file_format == "pdf":
             container_size_check = {
                 "checked": False,

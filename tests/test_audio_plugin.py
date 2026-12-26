@@ -1,3 +1,4 @@
+import numpy as np
 
 import wave
 
@@ -77,3 +78,59 @@ def test_reject_missing_wav(tmp_path):
 
     with pytest.raises(FileNotFoundError):
         AudioPlugin().analyze(audio_path)
+
+
+def test_autocorrelation_scans_short_and_long_echo_lags_in_long_recording():
+    rng = np.random.default_rng(44)
+    sample_rate = 8000
+    source = rng.normal(0, 1000, sample_rate * 30)
+    delayed = np.zeros_like(source)
+    delay = int(sample_rate * 0.1)
+    delayed[delay:] = source[:-delay]
+    recording = (source + 0.45 * delayed).astype(np.int16)
+    result = AudioPlugin._autocorrelation_indicators(recording, sample_rate)
+    candidate_lags = [round(item["lag_ms"]) for item in result["candidate_peaks"]]
+    assert result["window_count"] > 1
+    assert any(abs(value - 100) <= 2 for value in candidate_lags)
+
+
+def test_riff_metadata_reader_decodes_list_info_and_unknown_chunks(tmp_path):
+    import struct
+    path = tmp_path / "metadata.wav"
+    fmt = struct.pack("<HHIIHH", 1, 1, 8000, 16000, 2, 16)
+    audio_data = b"\x00\x00" * 256
+    info_value = b"Unit Test Artist\x00"
+    info_item = b"IART" + len(info_value).to_bytes(4, "little") + info_value
+    list_payload = b"INFO" + info_item + (b"\x00" if len(info_item) % 2 else b"")
+    chunks = (
+        b"fmt " + len(fmt).to_bytes(4, "little") + fmt
+        + b"LIST" + len(list_payload).to_bytes(4, "little") + list_payload
+        + b"XTRA" + (3).to_bytes(4, "little") + b"abc\x00"
+        + b"data" + len(audio_data).to_bytes(4, "little") + audio_data
+    )
+    path.write_bytes(b"RIFF" + (len(chunks) + 4).to_bytes(4, "little") + b"WAVE" + chunks)
+    report = AudioPlugin().analyze(path)
+    riff = report["audio"]["riff_container"]
+    assert riff["list_info_metadata"]["IART"] == "Unit Test Artist"
+    assert "XTRA" in riff["unknown_chunk_ids"]
+
+
+def test_autocorrelation_detects_one_millisecond_echo():
+    rng = np.random.default_rng(1234)
+    sample_rate = 8000
+    source = rng.normal(0, 1000, sample_rate * 3)
+    delay = round(sample_rate * 0.001)
+    delayed = np.zeros_like(source)
+    delayed[delay:] = source[:-delay]
+    recording = (source + 0.45 * delayed).astype(np.int16)
+    result = AudioPlugin._autocorrelation_indicators(recording, sample_rate)
+    assert any(abs(item["lag_ms"] - 1.0) <= 0.2 for item in result["candidate_peaks"])
+
+
+def test_audio_lsb_stream_scanner_finds_printable_payload_and_signature():
+    marker = b"%PDF-1.7 Hidden"
+    bits = np.unpackbits(np.frombuffer(marker, dtype=np.uint8), bitorder="big")
+    low_bytes = (np.arange(bits.size, dtype=np.uint8) & 0xFE) | bits
+    result = AudioPlugin._lsb_stream_scan(low_bytes)
+    assert any(item["signature"] == "PDF" for item in result["signature_matches"])
+    assert any("%PDF-1.7" in item for item in result["printable_runs"])

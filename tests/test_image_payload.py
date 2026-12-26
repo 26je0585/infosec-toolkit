@@ -360,3 +360,43 @@ def test_detects_corrupted_embedded_payload(tmp_path):
         )
 
     assert not output_dir.exists()
+
+def test_png_text_metadata_is_preserved_during_embedding(tmp_path):
+    from PIL.PngImagePlugin import PngInfo
+    carrier = tmp_path / "metadata.png"
+    payload = tmp_path / "payload.txt"
+    output = tmp_path / "metadata-embedded.png"
+    metadata = PngInfo()
+    metadata.add_text("Description", "retain this metadata")
+    Image.new("RGB", (64, 64), (25, 50, 75)).save(carrier, pnginfo=metadata)
+    payload.write_text("small payload", encoding="utf-8")
+    ImagePayloadProcessor.embed(carrier, payload, output)
+    with Image.open(output) as embedded:
+        assert embedded.info.get("Description") == "retain this metadata"
+
+
+def test_apng_and_16_bit_png_are_rejected_for_embedding(tmp_path):
+    # A two-frame APNG is intentionally not rewritten as a single still frame.
+    first = Image.new("RGB", (32, 32), "red")
+    second = Image.new("RGB", (32, 32), "blue")
+    apng = tmp_path / "animated.png"
+    first.save(apng, save_all=True, append_images=[second], duration=100, loop=0)
+    payload = tmp_path / "payload.txt"
+    payload.write_text("payload", encoding="utf-8")
+    with pytest.raises(ValueError, match="(?i)multi-frame|16-bit"):
+        ImagePayloadProcessor.embed(apng, payload, tmp_path / "animated-out.png")
+
+    sixteen = tmp_path / "sixteen.png"
+    Image.fromarray(np.zeros((32, 32), dtype=np.uint16)).save(sixteen)
+    with pytest.raises(ValueError, match="16-bit"):
+        ImagePayloadProcessor.embed(sixteen, payload, tmp_path / "sixteen-out.png")
+
+
+def test_jpg_alias_reaches_analysis_only_plugin_and_refuses_embedding(tmp_path):
+    from infosec_toolkit.core.payload_processor import PayloadProcessor
+    carrier = tmp_path / "photo.jpg"
+    payload = tmp_path / "payload.txt"
+    Image.new("RGB", (16, 16), "green").save(carrier, format="JPEG")
+    payload.write_text("payload", encoding="utf-8")
+    with pytest.raises(ValueError, match="PNG and BMP only"):
+        PayloadProcessor.embed(carrier, payload, tmp_path / "out.jpg")

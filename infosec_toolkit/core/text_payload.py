@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .payload_codec import PayloadCodec
+from .safe_io import exclusive_binary_file
 
 
 class TextPayloadProcessor:
@@ -20,6 +21,7 @@ class TextPayloadProcessor:
     END = "\u2064\u2063\u2064\u2063\u2064\u2063"
 
     MAX_TEXT_PAYLOAD_SIZE = 2 * 1024 * 1024
+    MAX_TEXT_CARRIER_SIZE = 32 * 1024 * 1024
 
     @staticmethod
     def _decode_carrier(data: bytes) -> tuple[str, str]:
@@ -116,6 +118,8 @@ class TextPayloadProcessor:
                 f"{cls.MAX_TEXT_PAYLOAD_SIZE} bytes."
             )
 
+        if carrier_path.stat().st_size > cls.MAX_TEXT_CARRIER_SIZE:
+            raise ValueError("TXT carrier exceeds the 32 MB safety limit.")
         original_text, encoding = cls._decode_carrier(
             carrier_path.read_bytes()
         )
@@ -143,20 +147,16 @@ class TextPayloadProcessor:
             exist_ok=True,
         )
 
-        try:
-            encoded_output = output_text.encode(encoding)
+        encoded_output = output_text.encode(encoding)
 
-            if encoding == "utf-16-le":
-                encoded_output = b"\xff\xfe" + encoded_output
+        if encoding == "utf-16-le":
+            encoded_output = b"\xff\xfe" + encoded_output
 
-            elif encoding == "utf-16-be":
-                encoded_output = b"\xfe\xff" + encoded_output
+        elif encoding == "utf-16-be":
+            encoded_output = b"\xfe\xff" + encoded_output
 
-            output_path.write_bytes(encoded_output)
-
-        except Exception:
-            output_path.unlink(missing_ok=True)
-            raise
+        with exclusive_binary_file(output_path) as output_file:
+            output_file.write(encoded_output)
 
         return output_path
 
@@ -179,6 +179,8 @@ class TextPayloadProcessor:
                 "Text payload extraction requires a .txt carrier."
             )
 
+        if carrier_path.stat().st_size > cls.MAX_TEXT_CARRIER_SIZE:
+            raise ValueError("TXT carrier exceeds the 32 MB safety limit.")
         text, _encoding = cls._decode_carrier(
             carrier_path.read_bytes()
         )
@@ -240,11 +242,7 @@ class TextPayloadProcessor:
 
         output_path = output_dir / recovered["filename"]
 
-        if output_path.exists():
-            raise FileExistsError(
-                f"Recovered file already exists: {output_path}"
-            )
-
-        output_path.write_bytes(recovered["payload"])
+        with exclusive_binary_file(output_path) as output_file:
+            output_file.write(recovered["payload"])
 
         return output_path

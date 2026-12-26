@@ -146,3 +146,16 @@ def test_rejects_payload_length_over_limit():
 
     with pytest.raises(ValueError, match="limit"):
         PayloadCodec.decode(package)
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "CON", "CON.txt", "PRN", "AUX.log", "NUL", "COM1.txt", "COM9",
+        "LPT1", "LPT9.csv", "CON .txt", "con...txt",
+        "bad\nname.txt", "bad\x1fname.txt", "bi\u202ede.txt",
+        "trailing.", "trailing ",
+    ],
+)
+def test_rejects_windows_reserved_names_control_characters_and_trailing_dot_space(filename):
+    with pytest.raises(ValueError):
+        PayloadCodec.encode(filename, b"sample")

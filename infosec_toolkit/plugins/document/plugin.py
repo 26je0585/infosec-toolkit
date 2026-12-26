@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import zipfile
 import xml.etree.ElementTree as ET
+import hashlib
+import posixpath
+import re
 
 from pathlib import Path
 from typing import Any
@@ -43,6 +46,12 @@ class DocumentPlugin(BasePlugin):
     @property
     def supported_formats(self) -> tuple[str, ...]:
         return ("txt", "pdf", "docx")
+
+    @property
+    def detection_priority(self) -> int:
+        # TXT is the conservative fallback; specific plugins (for example SVG)
+        # should win when their content detector also recognizes the file.
+        return -100
 
     def detect_format(self, carrier_path: Path) -> str | None:
         try:
@@ -157,11 +166,20 @@ class DocumentPlugin(BasePlugin):
                 "attachment_details": [],
                 "xmp_metadata_present": False,
                 "open_action_present": False,
+                "javascript_present": False,
+                "javascript_action_count": 0,
+                "file_attachment_annotation_count": 0,
+                "file_attachment_annotation_names": [],
+                "invisible_text_rendering_mode_count": 0,
+                "tiny_text_size_operator_count": 0,
+                "pdf_font_summary": {},
+                "pdf_revision_eof_marker_count": 0,
+                "pdf_previous_revision_reference_count": 0,
                 "analysis_limited": False,
             },
             "notes": [
                 "PDF text extraction is not OCR; image-only pages may contain no extractable text.",
-                "Attachment names are listed, but attachment contents are not extracted.",
+                "PDF attachment content is inspected only for bounded sizes, SHA-256 digests and leading file signatures; attachments are not extracted or executed.",
             ],
         }
 
@@ -193,6 +211,12 @@ class DocumentPlugin(BasePlugin):
         annotation_types: dict[str, int] = {}
         annotation_details: list[dict[str, Any]] = []
         page_summaries: list[dict[str, Any]] = []
+        invisible_text_rendering_mode_count = 0
+        tiny_text_size_operator_count = 0
+        pdf_fonts: dict[str, int] = {}
+        unembedded_pdf_fonts: list[str] = []
+        file_attachment_annotation_count = 0
+        file_attachment_annotation_names: list[str] = []
 
         for page_index, page in enumerate(reader.pages):
 
@@ -222,6 +246,31 @@ class DocumentPlugin(BasePlugin):
             page_annotation_count = 0
             page_image_count = 0
             try:
+                content_object = page.get_contents()
+                content_bytes = content_object.get_data() if content_object is not None else b""
+                invisible_text_rendering_mode_count += len(re.findall(rb"(?<!\S)3\s+Tr\b", content_bytes))
+                tiny_text_size_operator_count += sum(
+                    1 for match in re.findall(rb"/[^\s/]+\s+([0-9]+(?:\.[0-9]+)?)\s+Tf\b", content_bytes)
+                    if float(match) <= 3.0
+                )
+                resources_for_fonts = page.get("/Resources")
+                resources_for_fonts = resources_for_fonts.get_object() if resources_for_fonts is not None else {}
+                fonts = resources_for_fonts.get("/Font", {})
+                fonts = fonts.get_object() if hasattr(fonts, "get_object") else fonts
+                if hasattr(fonts, "items"):
+                    for font_ref in fonts.values():
+                        font = font_ref.get_object() if hasattr(font_ref, "get_object") else font_ref
+                        font_name = str(font.get("/BaseFont", "/Unknown"))
+                        pdf_fonts[font_name] = pdf_fonts.get(font_name, 0) + 1
+                        descriptor = font.get("/FontDescriptor")
+                        if descriptor is not None:
+                            descriptor = descriptor.get_object() if hasattr(descriptor, "get_object") else descriptor
+                            if not any(key in descriptor for key in ("/FontFile", "/FontFile2", "/FontFile3")):
+                                if font_name not in unembedded_pdf_fonts:
+                                    unembedded_pdf_fonts.append(font_name)
+            except Exception:
+                result["notes"].append("At least one page content stream or font resource could not be fully inspected.")
+            try:
                 annotations = page.get("/Annots", []) or []
                 page_annotation_count = len(annotations)
                 resources = page.get("/Resources")
@@ -248,6 +297,13 @@ class DocumentPlugin(BasePlugin):
                     annotation_types[subtype] = annotation_types.get(subtype, 0) + 1
                     if subtype == "/Text":
                         text_annotation_count += 1
+                    if subtype == "/FileAttachment":
+                        file_attachment_annotation_count += 1
+                        file_spec = annotation.get("/FS")
+                        file_spec = file_spec.get_object() if hasattr(file_spec, "get_object") else file_spec
+                        if file_spec:
+                            attachment_name = str(file_spec.get("/UF") or file_spec.get("/F") or "(unnamed)")
+                            file_attachment_annotation_names.append(attachment_name[:500])
                     if len(annotation_details) < 500:
                         annotation_details.append({
                             "subtype": subtype,
@@ -269,9 +325,23 @@ class DocumentPlugin(BasePlugin):
                 attachment_values = attachments.get(attachment_name, [])
                 if not isinstance(attachment_values, list):
                     attachment_values = [attachment_values]
+                item_details = []
+                for value in attachment_values[:100]:
+                    if isinstance(value, bytes):
+                        signatures = []
+                        for label, signature in (("PDF", b"%PDF-"), ("ZIP", b"PK\x03\x04"), ("PNG", b"\x89PNG\r\n\x1a\n"), ("JPEG", b"\xff\xd8\xff"), ("ELF", b"\x7fELF")):
+                            if value.startswith(signature):
+                                signatures.append(label)
+                        item_details.append({
+                            "size_bytes": len(value),
+                            "sha256": hashlib.sha256(value).hexdigest(),
+                            "header_hex": value[:32].hex(" "),
+                            "detected_header_types": signatures,
+                        })
                 attachment_details.append({
                     "name": attachment_name,
                     "item_count": len(attachment_values),
+                    "items": item_details,
                     "sizes_bytes": [len(value) for value in attachment_values if isinstance(value, bytes)],
                 })
         except Exception:
@@ -301,8 +371,38 @@ class DocumentPlugin(BasePlugin):
             root = reader.trailer.get("/Root")
             root_object = root.get_object() if root is not None else {}
             open_action_present = "/OpenAction" in root_object
+            names_object = root_object.get("/Names")
+            names_object = names_object.get_object() if hasattr(names_object, "get_object") else names_object
+            javascript_present = bool(names_object and names_object.get("/JavaScript"))
+            javascript_action_count = 0
+            if names_object and names_object.get("/JavaScript"):
+                javascript_action_count += 1
+            open_action = root_object.get("/OpenAction")
+            open_action = open_action.get_object() if hasattr(open_action, "get_object") else open_action
+            if hasattr(open_action, "get") and str(open_action.get("/S", "")) == "/JavaScript":
+                javascript_action_count += 1
+                javascript_present = True
+            additional_actions = root_object.get("/AA")
+            if additional_actions is not None:
+                additional_actions = additional_actions.get_object() if hasattr(additional_actions, "get_object") else additional_actions
+                if hasattr(additional_actions, "values"):
+                    for action_ref in additional_actions.values():
+                        action = action_ref.get_object() if hasattr(action_ref, "get_object") else action_ref
+                        if hasattr(action, "get") and str(action.get("/S", "")) == "/JavaScript":
+                            javascript_action_count += 1
+                            javascript_present = True
         except Exception:
             open_action_present = False
+            javascript_present = False
+            javascript_action_count = 0
+
+        try:
+            raw_pdf = file_path.read_bytes()
+            revision_eof_marker_count = min(raw_pdf.count(b"%%EOF"), 1000)
+            previous_revision_reference_count = min(len(re.findall(rb"/Prev\s+[0-9]+", raw_pdf)), 1000)
+        except OSError:
+            revision_eof_marker_count = 0
+            previous_revision_reference_count = 0
 
         result["document"].update(
             {
@@ -320,6 +420,18 @@ class DocumentPlugin(BasePlugin):
                 "text_analysis": analyze_text_content("\n".join(extracted_text_parts)),
                 "xmp_metadata_present": xmp_metadata_present,
                 "open_action_present": open_action_present,
+                "javascript_present": javascript_present,
+                "javascript_action_count": javascript_action_count,
+                "file_attachment_annotation_count": file_attachment_annotation_count,
+                "file_attachment_annotation_names": sorted(set(file_attachment_annotation_names)),
+                "invisible_text_rendering_mode_count": invisible_text_rendering_mode_count,
+                "tiny_text_size_operator_count": tiny_text_size_operator_count,
+                "pdf_font_summary": {
+                    "font_resource_counts": pdf_fonts,
+                    "unembedded_font_names": sorted(unembedded_pdf_fonts),
+                },
+                "pdf_revision_eof_marker_count": revision_eof_marker_count,
+                "pdf_previous_revision_reference_count": previous_revision_reference_count,
             }
         )
 
@@ -334,60 +446,36 @@ class DocumentPlugin(BasePlugin):
     @staticmethod
     def _validate_docx_package(
         file_path: Path,
-    ) -> tuple[zipfile.ZipFile, list[zipfile.ZipInfo]]:
-
+    ) -> tuple[zipfile.ZipFile, list[zipfile.ZipInfo], Any]:
+        """Open and validate a DOCX while returning its owning context manager."""
+        archive_context = FileDetector.open_zip_package(file_path)
         try:
-            archive = zipfile.ZipFile(file_path, "r")
+            archive = archive_context.__enter__()
         except (zipfile.BadZipFile, OSError) as error:
             raise ValueError(
                 "The DOCX file is not a readable ZIP package."
             ) from error
 
-        entries = archive.infolist()
-
-        if len(entries) > MAX_DOCX_ENTRIES:
-            archive.close()
-            raise ValueError(
-                "DOCX package contains too many ZIP entries."
-            )
-
-        expanded_total = sum(item.file_size for item in entries)
-
-        if expanded_total > MAX_DOCX_EXPANDED_SIZE:
-            archive.close()
-            raise ValueError(
-                "DOCX expanded content exceeds the safety limit."
-            )
-
-        for item in entries:
-
-            if item.file_size > 1_000_000 and item.compress_size > 0:
-                ratio = item.file_size / item.compress_size
-
-                if ratio > 250:
-                    archive.close()
-                    raise ValueError(
-                        "DOCX contains an unusually compressed entry."
-                    )
-
-        names = {item.filename for item in entries}
-
-        required = {
-            "[Content_Types].xml",
-            "word/document.xml",
-        }
-
-        if not required.issubset(names):
-            archive.close()
-            raise ValueError(
-                "The ZIP file does not have the required DOCX structure."
-            )
-
         try:
-            content_types_root = ET.fromstring(
-                archive.read("[Content_Types].xml")
-            )
+            entries = archive.infolist()
+            if len(entries) > MAX_DOCX_ENTRIES:
+                raise ValueError("DOCX package contains too many ZIP entries.")
 
+            expanded_total = sum(item.file_size for item in entries)
+            if expanded_total > MAX_DOCX_EXPANDED_SIZE:
+                raise ValueError("DOCX expanded content exceeds the safety limit.")
+
+            for item in entries:
+                if item.file_size > 1_000_000 and item.compress_size > 0:
+                    if item.file_size / item.compress_size > 250:
+                        raise ValueError("DOCX contains an unusually compressed entry.")
+
+            names = {item.filename for item in entries}
+            required = {"[Content_Types].xml", "word/document.xml"}
+            if not required.issubset(names):
+                raise ValueError("The ZIP file does not have the required DOCX structure.")
+
+            content_types_root = ET.fromstring(archive.read("[Content_Types].xml"))
             main_document_type_found = any(
                 element.attrib.get("PartName") == "/word/document.xml"
                 and element.attrib.get("ContentType", "").endswith(
@@ -395,20 +483,12 @@ class DocumentPlugin(BasePlugin):
                 )
                 for element in content_types_root
             )
-
-        except (ET.ParseError, KeyError) as error:
-            archive.close()
-            raise ValueError(
-                "DOCX content-type metadata is invalid."
-            ) from error
-
-        if not main_document_type_found:
-            archive.close()
-            raise ValueError(
-                "The file is not a valid DOCX document package."
-            )
-
-        return archive, entries
+            if not main_document_type_found:
+                raise ValueError("The file is not a valid DOCX document package.")
+            return archive, entries, archive_context
+        except Exception:
+            archive_context.__exit__(*__import__("sys").exc_info())
+            raise
 
     @staticmethod
     def _xml_text_length(
@@ -431,8 +511,46 @@ class DocumentPlugin(BasePlugin):
 
         return value not in {"0", "false", "off", "no"}
 
+    @classmethod
+    def _xml_formatting_findings(cls, root: ET.Element) -> dict[str, Any]:
+        hidden_runs = 0
+        hidden_characters = 0
+        white_text_runs = 0
+        tiny_text_runs = 0
+        font_names: dict[str, int] = {}
+        for run in root.findall(".//" + WORD_NS + "r"):
+            properties = run.find(WORD_NS + "rPr")
+            if properties is None:
+                continue
+            hidden = cls._is_xml_true(properties.find(WORD_NS + "vanish")) or cls._is_xml_true(properties.find(WORD_NS + "specVanish"))
+            if hidden:
+                hidden_runs += 1
+                hidden_characters += cls._xml_text_length(run)
+            color = properties.find(WORD_NS + "color")
+            if color is not None and color.attrib.get(WORD_NS + "val", "").lower() in {"ffffff", "fff"}:
+                white_text_runs += 1
+            size = properties.find(WORD_NS + "sz")
+            if size is not None:
+                try:
+                    if int(size.attrib.get(WORD_NS + "val", "0")) <= 6:
+                        tiny_text_runs += 1
+                except ValueError:
+                    pass
+            fonts = properties.find(WORD_NS + "rFonts")
+            if fonts is not None:
+                font_name = fonts.attrib.get(WORD_NS + "ascii") or fonts.attrib.get(WORD_NS + "hAnsi")
+                if font_name:
+                    font_names[font_name] = font_names.get(font_name, 0) + 1
+        return {
+            "hidden_run_count": hidden_runs,
+            "hidden_text_character_count": hidden_characters,
+            "white_text_run_count": white_text_runs,
+            "tiny_text_run_count_at_or_below_3pt": tiny_text_runs,
+            "font_name_counts": font_names,
+        }
+
     def _analyze_docx(self, file_path: Path) -> dict[str, Any]:
-        archive, entries = self._validate_docx_package(file_path)
+        archive, entries, archive_context = self._validate_docx_package(file_path)
 
         try:
             document_xml = ET.fromstring(
@@ -526,6 +644,7 @@ class DocumentPlugin(BasePlugin):
                         "text": "".join(node.text or "" for node in comment.iter(WORD_NS + "t"))[:2_000],
                     })
 
+            body_formatting = self._xml_formatting_findings(document_xml)
             font_counts: dict[str, int] = {}
             font_size_counts: dict[str, int] = {}
             bold_run_count = 0
@@ -557,6 +676,22 @@ class DocumentPlugin(BasePlugin):
             header_parts = sorted(name for name in entry_names if name.startswith("word/header") and name.endswith(".xml"))
             footer_parts = sorted(name for name in entry_names if name.startswith("word/footer") and name.endswith(".xml"))
             custom_xml_parts = sorted(name for name in entry_names if name.startswith("customXml/"))
+            style_parts = sorted(name for name in entry_names if name == "word/styles.xml")
+            part_formatting: dict[str, Any] = {}
+            for part_name in header_parts + footer_parts + style_parts + [name for name in entry_names if name in {"word/footnotes.xml", "word/endnotes.xml"}]:
+                try:
+                    part_root = ET.fromstring(archive.read(part_name))
+                    part_formatting[part_name] = self._xml_formatting_findings(part_root)
+                except (ET.ParseError, KeyError, RuntimeError):
+                    part_formatting[part_name] = {"inspection_error": True}
+            extra_hidden_runs = sum(item.get("hidden_run_count", 0) for item in part_formatting.values())
+            extra_hidden_characters = sum(item.get("hidden_text_character_count", 0) for item in part_formatting.values())
+            white_text_run_count = sum(item.get("white_text_run_count", 0) for item in part_formatting.values())
+            tiny_text_run_count = sum(item.get("tiny_text_run_count_at_or_below_3pt", 0) for item in part_formatting.values())
+            style_count = 0
+            if style_parts:
+                styles_root = ET.fromstring(archive.read(style_parts[0]))
+                style_count = len(styles_root.findall(WORD_NS + "style"))
             note_parts = sorted(name for name in entry_names if name in {"word/footnotes.xml", "word/endnotes.xml"})
 
             image_count = sum(
@@ -566,7 +701,7 @@ class DocumentPlugin(BasePlugin):
             )
 
             external_relationship_count = 0
-
+            referenced_parts = {"[Content_Types].xml", "_rels/.rels", "word/document.xml", "docProps/core.xml", "docProps/app.xml"}
             for name in entry_names:
 
                 if not name.endswith(".rels"):
@@ -579,15 +714,28 @@ class DocumentPlugin(BasePlugin):
                 except ET.ParseError:
                     continue
 
-                external_relationship_count += sum(
-                    1
-                    for relation in relationships_root.findall(
-                        PACKAGE_REL_NS + "Relationship"
-                    )
-                    if relation.attrib.get(
-                        "TargetMode", ""
-                    ).lower() == "external"
-                )
+                for relation in relationships_root.findall(PACKAGE_REL_NS + "Relationship"):
+                    target = relation.attrib.get("Target", "")
+                    if relation.attrib.get("TargetMode", "").lower() == "external":
+                        external_relationship_count += 1
+                    elif target:
+                        if name == "_rels/.rels":
+                            base = ""
+                        elif "/_rels/" in name:
+                            base = name.split("/_rels/", 1)[0] + "/"
+                        else:
+                            base = ""
+                        resolved = posixpath.normpath(posixpath.join(base, target.lstrip("/")))
+                        referenced_parts.add(resolved)
+            unreferenced_package_members = sorted(
+                name for name in entry_names
+                if name not in referenced_parts and not name.endswith("/")
+            )
+            suspicious_member_names = sorted(
+                name for name in entry_names
+                if name.startswith(("/", "\\")) or "../" in name or "\x00" in name or ":" in name
+            )
+            zip_integrity_error = archive.testzip()
 
         except (
             ET.ParseError,
@@ -600,7 +748,7 @@ class DocumentPlugin(BasePlugin):
             ) from error
 
         finally:
-            archive.close()
+            archive_context.__exit__(None, None, None)
 
         try:
             word_document = WordDocument(str(file_path))
@@ -642,8 +790,13 @@ class DocumentPlugin(BasePlugin):
                     python_docx_table_count,
                 ),
                 "text_analysis": analyze_text_content(combined_text),
-                "hidden_run_count": hidden_run_count,
-                "hidden_text_character_count": hidden_character_count,
+                "hidden_run_count": hidden_run_count + extra_hidden_runs,
+                "hidden_text_character_count": hidden_character_count + extra_hidden_characters,
+                "hidden_formatting_by_part": part_formatting,
+                "white_text_run_count": white_text_run_count + body_formatting["white_text_run_count"],
+                "tiny_text_run_count_at_or_below_3pt": tiny_text_run_count + body_formatting["tiny_text_run_count_at_or_below_3pt"],
+                "style_count": style_count,
+                "rare_font_name_candidates": sorted(name for name, count in font_counts.items() if count == 1 and sum(font_counts.values()) >= 10),
                 "tracked_inserted_text_character_count": inserted_text_count,
                 "tracked_deleted_text_character_count": deleted_text_count,
                 "hyperlink_count": hyperlink_count,
@@ -666,6 +819,14 @@ class DocumentPlugin(BasePlugin):
                 "embedded_object_names": embedded_objects,
                 "image_count": image_count,
                 "external_relationship_count": external_relationship_count,
+                "zip_member_count": len(entries),
+                "zip_members": [
+                    {"name": item.filename, "size_bytes": item.file_size, "compressed_size_bytes": item.compress_size, "crc32": f"{item.CRC:08x}", "modified": item.date_time}
+                    for item in entries[:1000]
+                ],
+                "unreferenced_package_members": unreferenced_package_members[:500],
+                "suspicious_zip_member_names": suspicious_member_names[:500],
+                "zip_integrity_error_member": zip_integrity_error,
                 "metadata": metadata,
             },
             "notes": [

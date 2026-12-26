@@ -18,6 +18,16 @@ class BasePlugin(ABC):
     def supported_formats(self) -> tuple[str, ...]:
         """File extensions handled by this plugin, without leading dots."""
 
+    @property
+    def detection_priority(self) -> int:
+        """Higher values win when a generic and a specific plugin both match."""
+        return 0
+
+    @property
+    def payload_formats(self) -> tuple[str, ...]:
+        """Formats for which this plugin implements payload embed/extract."""
+        return self.supported_formats
+
     def supports_format(self, file_format: str) -> bool:
         normalized = file_format.lower().lstrip(".")
         return normalized in {value.lower().lstrip(".") for value in self.supported_formats}

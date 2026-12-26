@@ -59,3 +59,66 @@ def test_reject_missing_image(tmp_path):
 
     with pytest.raises(FileNotFoundError):
         ImagePlugin().analyze(image_path)
+
+
+def test_truncated_png_returns_structural_warning_instead_of_aborting(tmp_path):
+    path = tmp_path / "truncated.png"
+    Image.new("RGB", (16, 16), (10, 20, 30)).save(path)
+    path.write_bytes(path.read_bytes()[:-12])
+    result = ImagePlugin().analyze(path)
+    assert result["format"] == "png"
+    assert result["structure_analysis"]["valid_signature"] is True
+    assert result["structure_analysis"]["warnings"]
+
+
+def test_export_bit_planes_writes_24_plane_images(tmp_path):
+    path = tmp_path / "carrier.png"
+    Image.new("RGB", (12, 9), (0b10101010, 0b01010101, 0b11110000)).save(path)
+    outputs = ImagePlugin.export_bit_planes(path, tmp_path / "planes")
+    assert len(outputs) == 24
+    assert all(item.is_file() for item in outputs)
+    with Image.open(tmp_path / "planes" / "red_bit_7.png") as plane:
+        assert plane.getpixel((0, 0)) == 255
+
+
+def test_jpeg_analysis_is_supported_but_embedding_is_rejected(tmp_path):
+    path = tmp_path / "carrier.jpg"
+    Image.new("RGB", (16, 16), "blue").save(path, quality=90)
+    result = ImagePlugin().analyze(path)
+    assert result["format"] == "jpeg"
+    assert "structure_analysis" in result
+    from infosec_toolkit.core.image_payload import ImagePayloadProcessor
+    with pytest.raises(ValueError, match="PNG and BMP only"):
+        ImagePayloadProcessor._load_pixels(path)
+
+
+def test_export_wav_spectrogram_creates_png(tmp_path):
+    import math
+    import struct
+    import wave
+    rate = 8000
+    values = [int(5000 * math.sin(2 * math.pi * 440 * index / rate)) for index in range(rate)]
+    raw = b"".join(struct.pack("<h", value) for value in values)
+    wav_path = tmp_path / "tone.wav"
+    with wave.open(str(wav_path), "wb") as audio:
+        audio.setnchannels(1)
+        audio.setsampwidth(2)
+        audio.setframerate(rate)
+        audio.writeframes(raw)
+    output = tmp_path / "tone-spectrogram.png"
+    result = ImagePlugin.export_spectrogram(wav_path, output)
+    assert result == output
+    with Image.open(output) as image:
+        assert image.width > 1 and image.height > 1
+
+
+def test_image_lsb_stream_scanner_finds_planted_printable_marker():
+    import numpy as np
+    marker = b"%PDF-1.7 planted"
+    bits = np.unpackbits(np.frombuffer(marker, dtype=np.uint8), bitorder="big")
+    channel = (np.arange(bits.size, dtype=np.uint8) & 0xFE) | bits
+    image_values = np.repeat(channel.reshape(1, -1, 1), 3, axis=2)
+    image = Image.fromarray(image_values)
+    result = ImagePlugin._lsb_stream_scan(image)
+    assert result["candidate_count"] > 0
+    assert any(item["type"] == "PDF" for item in result["channels"]["R"]["embedded_signatures"])

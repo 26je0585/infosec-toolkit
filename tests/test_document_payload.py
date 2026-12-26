@@ -1,3 +1,5 @@
+import zipfile
+
 from docx import Document
 from pypdf import PdfReader, PdfWriter
 import pytest
@@ -124,3 +126,17 @@ def test_docx_without_payload_is_rejected(tmp_path):
             carrier,
             tmp_path / "recovered",
         )
+
+def test_docx_stores_highly_compressible_payload_without_breaking_extraction(tmp_path):
+    carrier = tmp_path / "carrier.docx"
+    payload = tmp_path / "large-zero-payload.bin"
+    embedded = tmp_path / "embedded.docx"
+    make_docx(carrier)
+    payload.write_bytes(b"\x00" * 200_000)
+
+    DocumentPayloadProcessor.embed_docx(carrier, payload, embedded)
+    recovered = DocumentPayloadProcessor.extract_docx(embedded, tmp_path / "recovered")
+
+    assert recovered.read_bytes() == payload.read_bytes()
+    with zipfile.ZipFile(embedded) as archive:
+        assert archive.getinfo(DocumentPayloadProcessor.DOCX_MEMBER_NAME).compress_type == zipfile.ZIP_STORED

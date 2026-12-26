@@ -39,7 +39,8 @@ class ExifToolAnalyzer:
             "-s",
             "--GPS:all",
             "--MakerNotes:all",
-            str(file_path),
+            "--",
+            str(file_path.resolve()),
         ]
 
         try:

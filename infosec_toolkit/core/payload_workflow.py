@@ -6,6 +6,7 @@ from typing import Any
 
 from .payload_codec import PayloadCodec
 from .payload_crypto import PayloadCrypto, PasswordRequiredError
+from .safe_io import exclusive_binary_file
 
 
 def _write_recovered_file(filename: str, payload: bytes, output_dir: Path) -> Path:
@@ -13,9 +14,7 @@ def _write_recovered_file(filename: str, payload: bytes, output_dir: Path) -> Pa
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / filename
-    if output_path.exists():
-        raise FileExistsError(f"Recovered file already exists: {output_path}")
-    with output_path.open("xb") as stream:
+    with exclusive_binary_file(output_path) as stream:
         stream.write(payload)
     return output_path
 
@@ -33,6 +32,11 @@ def embed_with_processor(
     carrier_path = Path(carrier_path)
     payload_path = Path(payload_path)
     output_path = Path(output_path)
+
+    if not payload_path.exists() or not payload_path.is_file():
+        raise FileNotFoundError(f"Payload file not found: {payload_path}")
+    payload_size = payload_path.stat().st_size
+    PayloadCodec._validate_payload_size(payload_size)
 
     if password is None:
         return processor.embed(carrier_path, payload_path, output_path)

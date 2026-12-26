@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import struct
 import zlib
+import unicodedata
 from typing import Any
 
 
@@ -28,11 +29,21 @@ class PayloadCodec:
         forbidden_characters = (
             "/", "\\", "\x00", ":", "*", "?", '"', "<", ">", "|"
         )
-
         if any(character in filename for character in forbidden_characters):
-            raise ValueError(
-                "Filename must be a simple name, not a path or unsafe name."
-            )
+            raise ValueError("Filename must be a simple name, not a path or unsafe name.")
+        if filename.endswith((".", " ")):
+            raise ValueError("Filename must not end with a dot or space.")
+        if any(unicodedata.category(character) in {"Cc", "Cf", "Cs"} for character in filename):
+            raise ValueError("Filename must not contain control or invisible formatting characters.")
+
+        # Reject Windows device names on every operating system so a carrier
+        # extracted on Windows cannot target a reserved device path.
+        device_stem = filename.split(".", 1)[0].rstrip(" .").casefold()
+        reserved_names = {"con", "prn", "aux", "nul"}
+        reserved_names.update(f"com{index}" for index in range(1, 10))
+        reserved_names.update(f"lpt{index}" for index in range(1, 10))
+        if device_stem in reserved_names:
+            raise ValueError("Filename uses a reserved Windows device name.")
 
         try:
             encoded_name = filename.encode("utf-8")

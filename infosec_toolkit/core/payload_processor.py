@@ -14,12 +14,15 @@ class PayloadProcessor:
         manager = PluginManager()
         manager.discover_plugins()
         plugin, detected_format = manager.detect_file(carrier_path)
-        expected_suffix = f".{detected_format}"
-        if carrier_path.suffix.lower() != expected_suffix:
+        expected_suffixes = {"jpeg": {".jpg", ".jpeg"}}.get(
+            detected_format, {f".{detected_format}"}
+        )
+        if carrier_path.suffix.lower() not in expected_suffixes:
+            preferred = " or ".join(sorted(expected_suffixes))
             raise ValueError(
                 f"Carrier contents are identified as {detected_format.upper()}, "
                 f"but the filename extension is {carrier_path.suffix or '(none)'}. "
-                f"Use the {expected_suffix} extension."
+                f"Use {preferred}."
             )
         return plugin
 
@@ -27,7 +30,7 @@ class PayloadProcessor:
     def supported_formats(cls) -> tuple[str, ...]:
         manager = PluginManager()
         manager.discover_plugins()
-        return manager.get_supported_formats()
+        return manager.get_supported_payload_formats()
 
     @classmethod
     def embed(

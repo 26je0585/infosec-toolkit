@@ -39,3 +39,14 @@ def test_zero_run_between_nonzero_samples_is_measured():
 
     assert result["longest_exact_zero_run_samples"] == 3
     assert result["longest_exact_zero_run_seconds"] == 0.000375
+
+
+def test_windowed_noise_floor_and_phase_reversal_are_reported():
+    sample_rate = 8000
+    times = np.arange(sample_rate) / sample_rate
+    samples = (8000 * np.sin(2 * np.pi * 440 * times)).astype(np.int16)
+    samples[4000:] *= -1
+    result = AudioForensicsAnalyzer.analyze_channel(samples, sample_rate, 16)
+    assert result["windowed_noise_floor"]["window_count"] >= 9
+    assert result["windowed_noise_floor"]["tenth_percentile_rms_estimate"] > 0
+    assert result["phase_discontinuities"]["possible_reversals"]

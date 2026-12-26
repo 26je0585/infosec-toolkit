@@ -1,5 +1,6 @@
 
 import json
+import hashlib
 
 from PIL import Image
 
@@ -90,6 +91,8 @@ def test_cli_embedding_and_extraction_round_trip(
     captured = capsys.readouterr()
 
     assert "Embedding successful!" in captured.out
+    expected_hash = hashlib.sha256(payload.read_bytes()).hexdigest()
+    assert f"Payload SHA-256: {expected_hash}" in captured.out
 
     recovered_dir = tmp_path / "recovered"
 
@@ -112,3 +115,12 @@ def test_cli_embedding_and_extraction_round_trip(
 
     assert "Extraction successful!" in captured.out
     assert "LIKITH" in captured.out
+    assert f"Recovered SHA-256: {expected_hash}" in captured.out
+
+
+def test_analyze_cli_exports_bit_planes(tmp_path, capsys):
+    carrier = create_test_image(tmp_path / "planes.png")
+    destination = tmp_path / "planes"
+    main(["analyze", str(carrier), "--bit-planes", str(destination), "--no-exiftool"])
+    assert len(list(destination.glob("*.png"))) == 24
+    assert "Exported 24 bit-plane images" in capsys.readouterr().out

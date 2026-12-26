@@ -191,3 +191,71 @@ def test_text_detection_does_not_depend_on_filename_extension(tmp_path):
     result = DocumentPlugin().analyze(path)
 
     assert result["format"] == "txt"
+
+def test_pdf_reports_tiny_text_and_invisible_rendering_mode(tmp_path):
+    from pypdf.generic import DecodedStreamObject, NameObject
+    path = tmp_path / "tiny-hidden.pdf"
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=300, height=300)
+    content = DecodedStreamObject()
+    content.set_data(b"BT /F1 2 Tf 3 Tr (hidden tiny text) Tj 0 Tr ET")
+    page[NameObject("/Contents")] = content
+    with path.open("wb") as output:
+        writer.write(output)
+    document = DocumentPlugin().analyze(path)["document"]
+    assert document["tiny_text_size_operator_count"] >= 1
+    assert document["invisible_text_rendering_mode_count"] >= 1
+
+
+def test_docx_hidden_text_in_header_is_reported(tmp_path):
+    path = tmp_path / "header-hidden.docx"
+    document = Document()
+    run = document.sections[0].header.paragraphs[0].add_run("secret header")
+    run.font.hidden = True
+    document.add_paragraph("Visible body")
+    document.save(path)
+    report = DocumentPlugin().analyze(path)["document"]
+    assert report["hidden_run_count"] >= 1
+    assert any(name.startswith("word/header") for name in report["hidden_formatting_by_part"])
+
+
+def test_text_analysis_detects_expanded_confusable_lookalikes(tmp_path):
+    path = tmp_path / "confusables.txt"
+    path.write_text("paѕѕword ԛuest", encoding="utf-8")
+    analysis = DocumentPlugin().analyze(path)["document"]["text_analysis"]
+    assert analysis["confusable_lookalike_count"] >= 3
+    assert any(item["code_point"] == "U+0455" for item in analysis["confusable_lookalike_examples"])
+
+
+def test_pdf_javascript_and_embedded_attachment_content_indicators(tmp_path):
+    from pypdf.generic import DictionaryObject, NameObject, TextStringObject
+    path = tmp_path / "javascript-attachment.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    writer.add_attachment("readme.txt", b"ordinary attachment content")
+    javascript = DictionaryObject({
+        NameObject("/S"): NameObject("/JavaScript"),
+        NameObject("/JS"): TextStringObject('app.alert("demo")'),
+    })
+    writer._root_object.update({NameObject("/OpenAction"): javascript})
+    with path.open("wb") as output:
+        writer.write(output)
+    report = DocumentPlugin().analyze(path)["document"]
+    assert report["javascript_present"] is True
+    assert report["javascript_action_count"] >= 1
+    attachment = next(item for item in report["attachment_details"] if item["name"] == "readme.txt")
+    assert attachment["items"][0]["size_bytes"] == len(b"ordinary attachment content")
+    assert len(attachment["items"][0]["sha256"]) == 64
+
+
+def test_docx_white_and_tiny_font_runs_are_reported(tmp_path):
+    from docx.shared import Pt, RGBColor
+    path = tmp_path / "format-anomalies.docx"
+    document = Document()
+    run = document.add_paragraph().add_run("review formatting")
+    run.font.size = Pt(2)
+    run.font.color.rgb = RGBColor(255, 255, 255)
+    document.save(path)
+    report = DocumentPlugin().analyze(path)["document"]
+    assert report["tiny_text_run_count_at_or_below_3pt"] >= 1
+    assert report["white_text_run_count"] >= 1

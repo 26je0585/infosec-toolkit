@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import struct
 import zlib
 from pathlib import Path
@@ -8,11 +9,14 @@ from typing import Any
 
 import numpy as np
 from PIL import ExifTags, Image, ImageStat, UnidentifiedImageError
+from PIL.PngImagePlugin import PngInfo
 
 from ...core.image_capacity import ImageCapacityAnalyzer
+from ...core.file_detector import FileDetector
 from ...core.image_payload import ImagePayloadProcessor
 from ...core.payload_workflow import embed_with_processor, extract_with_processor
 from ...core.plugin_interface import BasePlugin
+from ...core.safe_io import exclusive_binary_file
 
 
 class ImagePlugin(BasePlugin):
@@ -28,15 +32,27 @@ class ImagePlugin(BasePlugin):
 
     @property
     def supported_formats(self) -> tuple[str, ...]:
+        return ("png", "bmp", "jpeg")
+
+    @property
+    def payload_formats(self) -> tuple[str, ...]:
         return ("png", "bmp")
 
     def detect_format(self, carrier_path: Path) -> str | None:
+        # Signature detection intentionally does not decode pixels. A damaged
+        # PNG must still reach this plugin so its chunk structure can be reported.
         try:
-            with Image.open(carrier_path) as image:
-                detected = (image.format or "").lower()
-            return detected if self.supports_format(detected) else None
-        except (OSError, UnidentifiedImageError):
+            with Path(carrier_path).open("rb") as stream:
+                header = stream.read(8)
+            if header == self.PNG_SIGNATURE:
+                return "png"
+            if header.startswith(b"BM") and FileDetector.is_bmp_file(Path(carrier_path)):
+                return "bmp"
+            if header.startswith(b"\xff\xd8\xff"):
+                return "jpeg"
+        except OSError:
             return None
+        return None
 
     @staticmethod
     def _json_safe(value: Any) -> Any:
@@ -179,6 +195,8 @@ class ImagePlugin(BasePlugin):
                     break
             if len(chunks) >= cls.MAX_PNG_CHUNKS:
                 warnings.append("PNG chunk count exceeded the configured inspection limit.")
+            if not seen_iend:
+                warnings.append("PNG IEND end chunk is missing or truncated.")
         return {
             "valid_signature": True,
             "chunk_count": len(chunks),
@@ -252,6 +270,165 @@ class ImagePlugin(BasePlugin):
             )
         return results
 
+    @staticmethod
+    def export_bit_planes(carrier_path: Path, output_dir: Path) -> list[Path]:
+        """Write 24 grayscale RGB bit-plane images (8 per colour channel)."""
+        carrier_path = Path(carrier_path)
+        output_dir = Path(output_dir)
+        if not carrier_path.is_file():
+            raise FileNotFoundError(f"Image file not found: {carrier_path}")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        outputs: list[Path] = []
+        with Image.open(carrier_path) as source:
+            if (source.format or "").lower() not in {"png", "bmp", "jpeg"}:
+                raise ValueError("Bit-plane export supports PNG, BMP and JPEG images.")
+            if source.width * source.height > ImageCapacityAnalyzer.MAX_IMAGE_PIXELS:
+                raise ValueError("Image exceeds the configured pixel analysis limit.")
+            rgb = np.asarray(source.convert("RGB"), dtype=np.uint8)
+        for channel_index, channel_name in enumerate(("red", "green", "blue")):
+            values = rgb[:, :, channel_index]
+            for bit in range(8):
+                plane = (((values >> bit) & 1) * 255).astype(np.uint8)
+                target = output_dir / f"{channel_name}_bit_{bit}.png"
+                with exclusive_binary_file(target) as stream:
+                    Image.fromarray(plane, mode="L").save(stream, format="PNG")
+                outputs.append(target)
+        return outputs
+
+    @staticmethod
+    def export_spectrogram(carrier_path: Path, output_path: Path) -> Path:
+        """Create a compact grayscale STFT spectrogram for a WAV file."""
+        import wave
+        from ...core.safe_io import exclusive_binary_file
+
+        with wave.open(str(carrier_path), "rb") as audio:
+            channels = audio.getnchannels()
+            width = audio.getsampwidth()
+            rate = audio.getframerate()
+            frames = audio.getnframes()
+            if frames * channels * width > 256 * 1024 * 1024:
+                raise ValueError("WAV carrier exceeds the 256 MB analysis safety limit.")
+            raw = audio.readframes(frames)
+        if channels <= 0 or rate <= 0 or width not in (1, 2, 3, 4):
+            raise ValueError("Unsupported WAV parameters for spectrogram export.")
+        from ...plugins.audio.plugin import AudioPlugin
+        samples = AudioPlugin._decode_pcm_samples(raw, width).reshape(frames, channels)[:, 0].astype(np.float64)
+        if samples.size < 256:
+            raise ValueError("WAV is too short for a useful spectrogram.")
+        frame_size = 512
+        hop = 128
+        window = np.hanning(frame_size)
+        columns = []
+        for start in range(0, samples.size - frame_size + 1, hop):
+            spectrum = np.abs(np.fft.rfft(samples[start:start + frame_size] * window))
+            columns.append(20 * np.log10(np.maximum(spectrum, 1e-8)))
+        matrix = np.asarray(columns, dtype=np.float64).T
+        low, high = np.percentile(matrix, [5, 99])
+        scaled = np.clip((matrix - low) / max(1e-9, high - low), 0, 1)
+        pixels = np.flipud((scaled * 255).astype(np.uint8))
+        target = Path(output_path)
+        with exclusive_binary_file(target) as stream:
+            Image.fromarray(pixels, mode="L").save(stream, format="PNG")
+        return target
+
+    @staticmethod
+    def _jpeg_structure(path: Path) -> dict[str, Any]:
+        file_size = path.stat().st_size
+        with path.open("rb") as stream:
+            data = stream.read(min(file_size, 64 * 1024 * 1024 + 1))
+        if len(data) < 4 or not data.startswith(b"\xff\xd8"):
+            return {"valid_signature": False, "warnings": ["Invalid JPEG SOI marker."]}
+        segments: list[dict[str, Any]] = []
+        position = 2
+        saw_scan = False
+        warnings: list[str] = []
+        while position < len(data):
+            if data[position] != 0xFF:
+                if saw_scan:
+                    position += 1
+                    continue
+                warnings.append("Unexpected byte outside JPEG marker segment.")
+                position += 1
+                continue
+            while position < len(data) and data[position] == 0xFF:
+                position += 1
+            if position >= len(data):
+                break
+            marker = data[position]
+            position += 1
+            if marker == 0xD9:
+                break
+            if marker == 0xDA:
+                saw_scan = True
+                if position + 2 > len(data):
+                    warnings.append("Truncated JPEG SOS segment.")
+                    break
+                length = int.from_bytes(data[position:position + 2], "big")
+                segments.append({"marker": "SOS", "offset_bytes": position - 2, "length_bytes": length})
+                if length < 2 or position + length > len(data):
+                    warnings.append("Invalid JPEG SOS segment length.")
+                    break
+                position += length
+                continue
+            if marker in {0x01, *range(0xD0, 0xD8)}:
+                segments.append({"marker": f"0xFF{marker:02X}", "standalone": True})
+                continue
+            if position + 2 > len(data):
+                warnings.append("Truncated JPEG segment length.")
+                break
+            length = int.from_bytes(data[position:position + 2], "big")
+            if length < 2 or position + length > len(data):
+                warnings.append("JPEG segment extends beyond the readable file data.")
+                break
+            segments.append({"marker": f"0xFF{marker:02X}", "offset_bytes": position - 2, "length_bytes": length})
+            position += length
+            if len(segments) >= 10_000:
+                warnings.append("JPEG segment count exceeded the inspection limit.")
+                break
+        eoi = data.rfind(b"\xff\xd9")
+        if file_size > len(data):
+            warnings.append("JPEG exceeds the bounded segment-inspection window.")
+        return {
+            "valid_signature": True,
+            "segment_count": len(segments),
+            "segments": segments,
+            "eoi_found": eoi >= 0,
+            "trailing_bytes_after_eoi": max(0, file_size - (eoi + 2)) if eoi >= 0 else None,
+            "appended_data_detected": bool(eoi >= 0 and file_size > eoi + 2),
+            "warnings": warnings,
+            "note": "JPEG segment inspection is bounded; entropy-coded image data is not fully decoded by this structural pass.",
+        }
+
+    @staticmethod
+    def _lsb_stream_scan(image: Image.Image) -> dict[str, Any]:
+        findings: dict[str, Any] = {}
+        total_hits = 0
+        for channel_name in ("R", "G", "B"):
+            values = np.asarray(image.getchannel(channel_name), dtype=np.uint8).reshape(-1)
+            values = values[:2_000_000]
+            packed = np.packbits(values & 1, bitorder="big").tobytes()
+            strings = [
+                match.group(0).decode("ascii", "replace")[:160]
+                for match in re.finditer(rb"[ -~]{8,}", packed)
+            ][:20]
+            signatures = []
+            for label, signature in (("PNG", b"\x89PNG\r\n\x1a\n"), ("JPEG", b"\xff\xd8\xff"), ("PDF", b"%PDF-"), ("ZIP", b"PK\x03\x04"), ("ELF", b"\x7fELF")):
+                offset = packed.find(signature)
+                if offset >= 0:
+                    signatures.append({"type": label, "offset_bytes": offset})
+            findings[channel_name] = {
+                "scanned_channel_values": int(values.size),
+                "packed_bytes": len(packed),
+                "candidate_printable_strings": strings,
+                "embedded_signatures": signatures,
+            }
+            total_hits += len(strings) + len(signatures)
+        return {
+            "channels": findings,
+            "candidate_count": total_hits,
+            "note": "LSB stream candidates are heuristic leads. Natural image data can produce printable strings or signature-like byte sequences.",
+        }
+
     def analyze(self, carrier_path: Path) -> dict[str, Any]:
         carrier_path = Path(carrier_path)
         if not carrier_path.exists():
@@ -268,7 +445,7 @@ class ImagePlugin(BasePlugin):
                 image.load()
                 image_format = (image.format or "").lower()
                 if image_format not in self.supported_formats:
-                    raise ValueError("The file is not a supported PNG or BMP image.")
+                    raise ValueError("The file is not a supported PNG, BMP or JPEG image.")
                 original_mode = image.mode
                 has_transparency = "A" in image.getbands() or "transparency" in image.info
                 analysis_image = image.convert("RGBA" if has_transparency else "RGB")
@@ -299,8 +476,15 @@ class ImagePlugin(BasePlugin):
                             {"rgb": list(color), "pixel_count": count}
                             for count, color in sorted(colors, reverse=True)[:10]
                         ]
-                payload_capacity = ImageCapacityAnalyzer.calculate(width, height, image_format)
-                structure = self._png_structure(carrier_path) if image_format == "png" else self._bmp_structure(carrier_path)
+                payload_capacity = (
+                    ImageCapacityAnalyzer.calculate(width, height, image_format)
+                    if image_format in {"png", "bmp"} else None
+                )
+                structure = (
+                    self._png_structure(carrier_path) if image_format == "png"
+                    else self._bmp_structure(carrier_path) if image_format == "bmp"
+                    else self._jpeg_structure(carrier_path)
+                )
                 frames = int(getattr(image, "n_frames", 1))
                 report = {
                     "file_name": carrier_path.name,
@@ -318,6 +502,7 @@ class ImagePlugin(BasePlugin):
                     "frame_count": frames,
                     "metadata": metadata,
                     "channels": channel_results,
+                    "lsb_stream_scan": self._lsb_stream_scan(analysis_image),
                     "color_analysis": {
                         "unique_rgb_color_count": color_count,
                         "exact_color_count_calculated": color_count is not None,
@@ -334,9 +519,29 @@ class ImagePlugin(BasePlugin):
                     ],
                 }
                 return report
-        except UnidentifiedImageError as error:
-            raise ValueError("The file is not a valid readable image.") from error
-        except (OSError, Image.DecompressionBombError) as error:
+        except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as error:
+            try:
+                with carrier_path.open("rb") as stream:
+                    signature = stream.read(8)
+                if signature == self.PNG_SIGNATURE:
+                    structure = self._png_structure(carrier_path)
+                    structure.setdefault("warnings", []).append(
+                        f"Pixel decoding failed; structural inspection was retained: {type(error).__name__}: {error}"
+                    )
+                    return {
+                        "file_name": carrier_path.name,
+                        "format": "png",
+                        "file_size_bytes": carrier_path.stat().st_size,
+                        "structure_analysis": structure,
+                        "analysis_notes": [
+                            "The PNG could not be fully decoded. Chunk and CRC findings are still reported where readable.",
+                            "Pixel, channel and bit-plane analysis is unavailable for this damaged file.",
+                        ],
+                    }
+            except OSError:
+                pass
+            if isinstance(error, UnidentifiedImageError):
+                raise ValueError("The file is not a valid readable image.") from error
             raise ValueError(f"Could not safely read image: {error}") from error
 
     def embed(self, carrier_path: Path, payload_path: Path, output_path: Path, password: str | None = None) -> Path:

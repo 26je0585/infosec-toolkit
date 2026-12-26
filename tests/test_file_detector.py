@@ -26,11 +26,38 @@ def test_detect_png(tmp_path):
     assert FileDetector().detect(path) == "png"
 
 
+def make_bmp_header(width=1, height=1):
+    pixel_data = b"\x00\x00\x00\x00"
+    pixel_offset = 54
+    file_size = pixel_offset + len(pixel_data)
+    header = (
+        b"BM"
+        + file_size.to_bytes(4, "little")
+        + b"\x00\x00\x00\x00"
+        + pixel_offset.to_bytes(4, "little")
+        + (40).to_bytes(4, "little")
+        + width.to_bytes(4, "little", signed=True)
+        + height.to_bytes(4, "little", signed=True)
+        + (1).to_bytes(2, "little")
+        + (24).to_bytes(2, "little")
+        + b"\x00" * 24
+    )
+    return header + pixel_data
+
+
 def test_detect_bmp(tmp_path):
     path = tmp_path / "test.bin"
-    path.write_bytes(b"BM")
+    path.write_bytes(make_bmp_header())
 
     assert FileDetector().detect(path) == "bmp"
+
+
+@pytest.mark.parametrize("prefix", [b"BM", b"PK"])
+def test_text_starting_with_binary_signature_is_still_text(tmp_path, prefix):
+    path = tmp_path / "notes.txt"
+    path.write_bytes(prefix + b" notes are ordinary UTF-8 text")
+
+    assert FileDetector().detect(path) == "txt"
 
 
 def test_detect_wav(tmp_path):

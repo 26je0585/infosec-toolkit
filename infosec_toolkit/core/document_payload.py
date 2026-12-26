@@ -7,6 +7,8 @@ from typing import Any
 from pypdf import PdfReader, PdfWriter
 
 from .payload_codec import PayloadCodec
+from .safe_io import exclusive_binary_file
+from .file_detector import FileDetector
 
 
 class DocumentPayloadProcessor:
@@ -24,6 +26,7 @@ class DocumentPayloadProcessor:
 
     MAX_DOCX_ENTRIES = 10_000
     MAX_DOCX_EXPANDED_SIZE = 250 * 1024 * 1024
+    MAX_DOCUMENT_CARRIER_SIZE = 100 * 1024 * 1024
 
     @staticmethod
     def _validate_paths(
@@ -41,6 +44,9 @@ class DocumentPayloadProcessor:
             raise FileNotFoundError(
                 f"Payload file not found: {payload_path}"
             )
+        if carrier_path.stat().st_size > DocumentPayloadProcessor.MAX_DOCUMENT_CARRIER_SIZE:
+            raise ValueError("Document carrier exceeds the 100 MB safety limit.")
+        PayloadCodec._validate_payload_size(payload_path.stat().st_size)
 
         if output_path.suffix.lower() != suffix:
             raise ValueError(
@@ -76,6 +82,8 @@ class DocumentPayloadProcessor:
 
     @staticmethod
     def _read_pdf(path: Path) -> PdfReader:
+        if Path(path).stat().st_size > DocumentPayloadProcessor.MAX_DOCUMENT_CARRIER_SIZE:
+            raise ValueError("PDF carrier exceeds the 100 MB safety limit.")
         try:
             reader = PdfReader(
                 str(path),
@@ -163,12 +171,10 @@ class DocumentPayloadProcessor:
                 exist_ok=True,
             )
 
-            with output_path.open("wb") as output_file:
+            with exclusive_binary_file(output_path) as output_file:
                 writer.write(output_file)
 
         except Exception as error:
-            output_path.unlink(missing_ok=True)
-
             raise ValueError(
                 f"Could not embed payload in PDF: {error}"
             ) from error
@@ -215,7 +221,8 @@ class DocumentPayloadProcessor:
                 f"Recovered file already exists: {output_path}"
             )
 
-        output_path.write_bytes(recovered["payload"])
+        with exclusive_binary_file(output_path) as output_file:
+            output_file.write(recovered["payload"])
 
         return output_path
 
@@ -304,7 +311,7 @@ class DocumentPayloadProcessor:
         )
 
         try:
-            with zipfile.ZipFile(carrier_path, "r") as source:
+            with FileDetector.open_zip_package(carrier_path) as source:
                 entries = cls._validate_docx(source)
 
                 existing_names = {
@@ -316,24 +323,23 @@ class DocumentPayloadProcessor:
                         "DOCX already contains an Infosec Toolkit payload member."
                     )
 
-                with zipfile.ZipFile(output_path, "w") as destination:
-                    destination.comment = source.comment
+                with exclusive_binary_file(output_path) as output_file:
+                    with zipfile.ZipFile(output_file, "w") as destination:
+                        destination.comment = source.comment
 
-                    for info in entries:
+                        for info in entries:
+                            destination.writestr(
+                                info,
+                                source.read(info.filename),
+                            )
+
                         destination.writestr(
-                            info,
-                            source.read(info.filename),
+                            cls.DOCX_MEMBER_NAME,
+                            package,
+                            compress_type=zipfile.ZIP_STORED,
                         )
 
-                    destination.writestr(
-                        cls.DOCX_MEMBER_NAME,
-                        package,
-                        compress_type=zipfile.ZIP_DEFLATED,
-                    )
-
         except Exception as error:
-            output_path.unlink(missing_ok=True)
-
             if isinstance(error, ValueError):
                 raise
 
@@ -356,9 +362,11 @@ class DocumentPayloadProcessor:
             raise FileNotFoundError(
                 f"DOCX carrier file not found: {carrier_path}"
             )
+        if carrier_path.stat().st_size > cls.MAX_DOCUMENT_CARRIER_SIZE:
+            raise ValueError("DOCX carrier exceeds the 100 MB safety limit.")
 
         try:
-            with zipfile.ZipFile(carrier_path, "r") as archive:
+            with FileDetector.open_zip_package(carrier_path) as archive:
                 entries = cls._validate_docx(archive)
 
                 matches = [
@@ -393,7 +401,8 @@ class DocumentPayloadProcessor:
                 f"Recovered file already exists: {output_path}"
             )
 
-        output_path.write_bytes(recovered["payload"])
+        with exclusive_binary_file(output_path) as output_file:
+            output_file.write(recovered["payload"])
 
         return output_path
 

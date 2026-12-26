@@ -128,3 +128,15 @@ def test_wrong_password_cannot_recover_payload(tmp_path):
             tmp_path / "recovered",
             password="incorrect-password",
         )
+
+
+def test_docx_200kb_zero_payload_round_trip_with_encryption(tmp_path):
+    carrier = create_carrier(tmp_path / "carrier.docx")
+    payload = tmp_path / "large-zero-payload.bin"
+    payload.write_bytes(b"\x00" * 200_000)
+    protected = tmp_path / "protected.docx"
+
+    PayloadProcessor.embed(carrier, payload, protected, password=PASSWORD)
+    recovered = PayloadProcessor.extract(protected, tmp_path / "recovered", password=PASSWORD)
+
+    assert recovered.read_bytes() == payload.read_bytes()

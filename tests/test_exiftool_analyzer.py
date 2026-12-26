@@ -104,3 +104,18 @@ def test_exiftool_invalid_json(tmp_path, monkeypatch):
 
     assert result["status"] == "invalid_output"
     assert result["metadata"] == {}
+
+
+def test_exiftool_places_option_terminator_before_filename(tmp_path, monkeypatch):
+    image_path = tmp_path / "-sample.png"
+    image_path.write_bytes(b"sample")
+    captured = {}
+    monkeypatch.setattr("infosec_toolkit.core.exiftool_analyzer.shutil.which", lambda name: "/usr/bin/exiftool")
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        return SimpleNamespace(returncode=0, stdout='[{"SourceFile":"x","File:FileType":"PNG"}]', stderr="")
+    monkeypatch.setattr("infosec_toolkit.core.exiftool_analyzer.subprocess.run", fake_run)
+    result = ExifToolAnalyzer().analyze(image_path)
+    assert result["status"] == "completed"
+    assert captured["command"][-2] == "--"
+    assert captured["command"][-1] == str(image_path.resolve())

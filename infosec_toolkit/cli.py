@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import sys
 from getpass import getpass
 from pathlib import Path
@@ -11,6 +12,7 @@ from .core.payload_crypto import PasswordRequiredError
 from .core.payload_processor import PayloadProcessor
 from .core.plugin_manager import PluginManager
 from .core.reporting import render_report, write_json_report, write_text_report
+from .core.safe_io import sanitize_terminal_text
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -26,6 +28,8 @@ def build_parser() -> argparse.ArgumentParser:
     analyze.add_argument("--report", type=Path, help="Save the complete JSON report.")
     analyze.add_argument("--text-report", type=Path, help="Save a formatted human-readable report.")
     analyze.add_argument("--no-exiftool", action="store_true", help="Skip optional ExifTool metadata inspection.")
+    analyze.add_argument("--bit-planes", type=Path, metavar="DIR", help="Export 24 RGB bit-plane PNG images into DIR.")
+    analyze.add_argument("--spectrogram", type=Path, metavar="PNG", help="Export a WAV spectrogram image to PNG.")
 
     embed = commands.add_parser("embed", help="Embed a payload in any supported carrier.")
     embed.add_argument("carrier", type=Path, help="Carrier file: PNG, BMP, WAV, TXT, PDF or DOCX.")
@@ -46,9 +50,23 @@ def _run_analysis(args: argparse.Namespace) -> dict[str, Any]:
     plugin, detected_format = manager.detect_file(args.file)
 
     print(f"\nDetected format: {detected_format.upper()}")
-    print(f"Selected plugin: {plugin.name}")
+    print(f"Selected plugin: {sanitize_terminal_text(plugin.name)}")
 
     findings = plugin.analyze(args.file)
+    bit_planes = getattr(args, "bit_planes", None)
+    if bit_planes is not None:
+        exporter = getattr(plugin, "export_bit_planes", None)
+        if exporter is None:
+            raise ValueError("Bit-plane export is available for supported image files only.")
+        paths = exporter(args.file, bit_planes)
+        print(f"Exported {len(paths)} bit-plane images to: {sanitize_terminal_text(bit_planes)}")
+    spectrogram = getattr(args, "spectrogram", None)
+    if spectrogram is not None:
+        if detected_format != "wav":
+            raise ValueError("Spectrogram export requires a WAV file.")
+        from .plugins.image.plugin import ImagePlugin
+        ImagePlugin.export_spectrogram(args.file, spectrogram)
+        print(f"Spectrogram image saved to: {sanitize_terminal_text(spectrogram)}")
     findings["header_analysis"] = HeaderAnalyzer().analyze(args.file, detected_format)
     if not args.no_exiftool:
         findings["external_metadata"] = ExifToolAnalyzer().analyze(args.file)
@@ -58,10 +76,10 @@ def _run_analysis(args: argparse.Namespace) -> dict[str, Any]:
 
     if args.report:
         write_json_report(findings, args.report)
-        print(f"\nComplete JSON report saved to: {args.report}")
+        print(f"\nComplete JSON report saved to: {sanitize_terminal_text(args.report)}")
     if args.text_report:
         write_text_report(findings, args.text_report, title=f"{detected_format.upper()} FORENSIC ANALYSIS")
-        print(f"Human-readable report saved to: {args.text_report}")
+        print(f"Human-readable report saved to: {sanitize_terminal_text(args.text_report)}")
     return findings
 
 
@@ -86,10 +104,11 @@ def _run_embedding(args: argparse.Namespace) -> Path:
     print("\nEmbedding successful!")
     selected_plugin = PayloadProcessor._get_plugin(args.carrier)
     print(f"Carrier plugin: {selected_plugin.name}")
-    print(f"Carrier: {args.carrier}")
-    print(f"Payload: {args.payload}")
+    print(f"Carrier: {sanitize_terminal_text(args.carrier)}")
+    print(f"Payload: {sanitize_terminal_text(args.payload)}")
+    print(f"Payload SHA-256: {hashlib.sha256(args.payload.read_bytes()).hexdigest()}")
     print(f"Password protection: {'Enabled' if password is not None else 'Disabled'}")
-    print(f"Output carrier: {output_path}")
+    print(f"Output carrier: {sanitize_terminal_text(output_path)}")
     return output_path
 
 
@@ -106,16 +125,18 @@ def _run_extraction(args: argparse.Namespace) -> Path:
             password=password,
         )
     print("\nExtraction successful!")
-    print(f"Recovered file: {recovered_path}")
-    print(f"Saved directory: {recovered_path.parent}")
+    print(f"Recovered file: {sanitize_terminal_text(recovered_path)}")
+    print(f"Saved directory: {sanitize_terminal_text(recovered_path.parent)}")
     print(f"Recovered size: {recovered_path.stat().st_size:,} bytes")
+    digest = hashlib.sha256(recovered_path.read_bytes()).hexdigest()
+    print(f"Recovered SHA-256: {digest}")
     if recovered_path.suffix.lower() in {".txt", ".md", ".csv", ".json"}:
         try:
             content = recovered_path.read_text(encoding="utf-8")
             preview = content[:2000]
             print("\nRecovered text preview")
             print("-" * 40)
-            print(preview)
+            print(sanitize_terminal_text(preview))
             if len(content) > len(preview):
                 print("\n[Preview shortened. The complete file is saved above.]")
         except (UnicodeDecodeError, OSError):
@@ -145,6 +166,8 @@ def _interactive_menu() -> int:
                     report=Path(report_path) if report_path else None,
                     text_report=Path(text_path) if text_path else None,
                     no_exiftool=False,
+                    bit_planes=None,
+                    spectrogram=None,
                 )
                 _run_analysis(args)
             elif choice == "2":
@@ -168,7 +191,7 @@ def _interactive_menu() -> int:
             else:
                 print("Please choose a number from 1 to 5.")
         except (FileNotFoundError, FileExistsError, ValueError, OSError, ImportError) as error:
-            print(f"\nError: {error}", file=sys.stderr)
+            print(f"\nError: {sanitize_terminal_text(error)}", file=sys.stderr)
         input("\nPress Enter to return to the menu...")
 
 
@@ -193,7 +216,7 @@ def main(argv: list[str] | None = None) -> int:
             _run_extraction(args)
         return 0
     except (FileNotFoundError, FileExistsError, ValueError, ImportError, OSError, NotImplementedError) as error:
-        parser.error(str(error))
+        parser.error(sanitize_terminal_text(error))
     return 2
 
 

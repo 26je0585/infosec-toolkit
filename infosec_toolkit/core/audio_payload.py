@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import struct
+
+import numpy as np
 from pathlib import Path
 
 from .payload_codec import PayloadCodec
+from .safe_io import exclusive_binary_file
 
 
 class AudioPayloadProcessor:
@@ -15,6 +18,7 @@ class AudioPayloadProcessor:
     """
 
     SUPPORTED_WIDTHS = {8, 16, 24, 32}
+    MAX_WAV_SIZE_BYTES = 256 * 1024 * 1024
     RIFF_HEADER = struct.Struct("<4sI4s")
     CHUNK_HEADER = struct.Struct("<4sI")
 
@@ -156,6 +160,8 @@ class AudioPayloadProcessor:
             output_path,
         )
 
+        if carrier_path.stat().st_size > cls.MAX_WAV_SIZE_BYTES:
+            raise ValueError(f"WAV carrier exceeds the {cls.MAX_WAV_SIZE_BYTES // (1024 * 1024)} MB safety limit.")
         raw = carrier_path.read_bytes()
         info = cls._parse_wave(raw)
 
@@ -179,32 +185,22 @@ class AudioPayloadProcessor:
             payload_path.read_bytes(),
         )
 
-        bits = [
-            (byte >> shift) & 1
-            for byte in package
-            for shift in range(7, -1, -1)
-        ]
-
+        bits = np.unpackbits(np.frombuffer(package, dtype=np.uint8), bitorder="big")
         result = bytearray(raw)
         start = info["data_offset"]
         width = info["sample_width_bytes"]
-
-        for bit_index, bit in enumerate(bits):
-            sample_byte = start + bit_index * width
-            result[sample_byte] = (
-                (result[sample_byte] & 0xFE) | bit
-            )
+        sample_offsets = start + np.arange(bits.size, dtype=np.int64) * width
+        audio_bytes = np.frombuffer(result, dtype=np.uint8).copy()
+        audio_bytes[sample_offsets] = (audio_bytes[sample_offsets] & 0xFE) | bits
+        result = bytearray(audio_bytes.tobytes())
 
         output_path.parent.mkdir(
             parents=True,
             exist_ok=True,
         )
 
-        try:
-            output_path.write_bytes(result)
-        except Exception:
-            output_path.unlink(missing_ok=True)
-            raise
+        with exclusive_binary_file(output_path) as output_file:
+            output_file.write(result)
 
         return output_path
 
@@ -222,6 +218,8 @@ class AudioPayloadProcessor:
                 f"WAV carrier file not found: {carrier_path}"
             )
 
+        if carrier_path.stat().st_size > cls.MAX_WAV_SIZE_BYTES:
+            raise ValueError(f"WAV carrier exceeds the {cls.MAX_WAV_SIZE_BYTES // (1024 * 1024)} MB safety limit.")
         raw = carrier_path.read_bytes()
         info = cls._parse_wave(raw)
 
@@ -237,17 +235,10 @@ class AudioPayloadProcessor:
                     "WAV carrier is too small for the embedded package."
                 )
 
-            output = bytearray(byte_count)
-
-            for bit_index in range(bit_count):
-                sample_byte = start + bit_index * width
-                bit = raw[sample_byte] & 1
-
-                output[bit_index // 8] |= (
-                    bit << (7 - bit_index % 8)
-                )
-
-            return bytes(output)
+            sample_offsets = start + np.arange(bit_count, dtype=np.int64) * width
+            raw_array = np.frombuffer(raw, dtype=np.uint8)
+            bits = raw_array[sample_offsets] & 1
+            return np.packbits(bits, bitorder="big").tobytes()
 
         header_size = PayloadCodec.HEADER.size
         header = read_bytes(header_size)
@@ -300,13 +291,7 @@ class AudioPayloadProcessor:
 
         output_path = output_dir / recovered["filename"]
 
-        if output_path.exists():
-            raise FileExistsError(
-                f"Recovered file already exists: {output_path}"
-            )
-
-        output_path.write_bytes(recovered["payload"])
-
-        return output_path
+        with exclusive_binary_file(output_path) as output_file:
+            output_file.write(recovered["payload"])
 
         return output_path

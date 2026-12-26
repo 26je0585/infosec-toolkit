@@ -5,10 +5,13 @@ import hashlib
 import hmac
 import os
 import struct
+from functools import lru_cache
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives import hashes
 
 
 class PasswordRequiredError(ValueError):
@@ -19,7 +22,8 @@ class PayloadCrypto:
     """Encrypt payload packages using Argon2id and AES-256-GCM."""
 
     MAGIC = b"IFSPENC1"
-    VERSION = 1
+    VERSION = 2
+    LEGACY_VERSION = 1
 
     # magic, version, ciphertext length, Argon2 memory, iterations,
     # lanes, reserved flags. This header is 23 bytes.
@@ -79,6 +83,37 @@ class PayloadCrypto:
 
         return kdf.derive(password.encode("utf-8"))
 
+    @staticmethod
+    def derive_subkey(master_key: bytes, purpose: bytes) -> bytes:
+        """Derive a purpose-specific key without reusing the Argon2id master key."""
+        if len(master_key) != 32:
+            raise ValueError("Master key must contain 32 bytes.")
+        return HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=None,
+            info=b"INFosec-Toolkit-v2/" + purpose,
+        ).derive(master_key)
+
+    @classmethod
+    def derive_position_key(cls, password: str, salt: bytes, version: int) -> bytes:
+        master_key = cls.derive_key(password, salt)
+        if version == cls.LEGACY_VERSION:
+            # Version 1 carriers used the Argon2id result directly.
+            return master_key
+        if version == cls.VERSION:
+            return cls.derive_subkey(master_key, b"image-position")
+        raise ValueError(f"Unsupported encryption version: {version}.")
+
+    @classmethod
+    def derive_encryption_key(cls, password: str, salt: bytes, version: int) -> bytes:
+        master_key = cls.derive_key(password, salt)
+        if version == cls.LEGACY_VERSION:
+            return master_key
+        if version == cls.VERSION:
+            return cls.derive_subkey(master_key, b"aes-256-gcm")
+        raise ValueError(f"Unsupported encryption version: {version}.")
+
     @classmethod
     def encrypt(
         cls,
@@ -110,7 +145,7 @@ class PayloadCrypto:
             0,
         )
 
-        key = cls.derive_key(password, salt)
+        key = cls.derive_encryption_key(password, salt, cls.VERSION)
 
         # Authenticate the header, salt and nonce as well as the payload.
         associated_data = header + salt + nonce
@@ -143,7 +178,7 @@ class PayloadCrypto:
         if magic != cls.MAGIC:
             raise ValueError("Encrypted payload identifier is invalid.")
 
-        if version != cls.VERSION:
+        if version not in {cls.LEGACY_VERSION, cls.VERSION}:
             raise ValueError(
                 f"Unsupported encryption version: {version}."
             )
@@ -166,6 +201,7 @@ class PayloadCrypto:
             raise ValueError("Encrypted payload length is invalid.")
 
         return {
+            "version": version,
             "ciphertext_size": ciphertext_size,
             "total_size": cls.BOOTSTRAP_SIZE + ciphertext_size,
         }
@@ -229,7 +265,7 @@ class PayloadCrypto:
         nonce = envelope[salt_end:nonce_end]
         ciphertext = envelope[nonce_end:]
 
-        key = cls.derive_key(password, salt)
+        key = cls.derive_encryption_key(password, salt, info["version"])
 
         associated_data = envelope[:nonce_end]
 
@@ -246,40 +282,81 @@ class PayloadCrypto:
             ) from None
 
     @staticmethod
-    def _feistel_domain_permutation(
-        value: int,
-        bits: int,
-        key: bytes,
-    ) -> int:
-        """Apply an HMAC-based Feistel permutation over a power-of-two domain."""
-
+    @lru_cache(maxsize=8)
+    def _feistel_round_tables(bits: int, key: bytes) -> tuple[tuple[int, ...], ...]:
+        """Precompute the small keyed round functions for repeated byte lookups."""
         half_bits = bits // 2
         mask = (1 << half_bits) - 1
         byte_width = (half_bits + 7) // 8
+        table_size = 1 << half_bits
+        tables: list[tuple[int, ...]] = []
+        for round_number in range(8):
+            values = []
+            for right in range(table_size):
+                message = (
+                    b"IFSP-POSITION-V1"
+                    + bytes([round_number])
+                    + right.to_bytes(byte_width, "big")
+                )
+                digest = hmac.new(key, message, hashlib.sha256).digest()
+                values.append(int.from_bytes(digest[:byte_width], "big") & mask)
+            tables.append(tuple(values))
+        return tuple(tables)
 
+    @classmethod
+    def _feistel_domain_permutation(
+        cls, value: int, bits: int, key: bytes
+    ) -> int:
+        """Apply the original HMAC Feistel permutation using cached round tables."""
+        half_bits = bits // 2
+        mask = (1 << half_bits) - 1
+        tables = cls._feistel_round_tables(bits, key)
         left = value >> half_bits
         right = value & mask
-
-        for round_number in range(8):
-            message = (
-                b"IFSP-POSITION-V1"
-                + bytes([round_number])
-                + right.to_bytes(byte_width, "big")
-            )
-
-            digest = hmac.new(
-                key,
-                message,
-                hashlib.sha256,
-            ).digest()
-
-            function_value = (
-                int.from_bytes(digest[:byte_width], "big") & mask
-            )
-
-            left, right = right, (left ^ function_value) & mask
-
+        for table in tables:
+            left, right = right, (left ^ table[right]) & mask
         return (left << half_bits) | right
+
+    @classmethod
+    def permuted_indices(
+        cls,
+        item_count: int,
+        domain_size: int,
+        key: bytes,
+        start: int = 0,
+        stop: int | None = None,
+    ):
+        """Vectorized cycle-walked positions for a prefix of a larger domain."""
+        import numpy as np
+
+        if item_count <= 0 or domain_size <= 0 or item_count > domain_size:
+            raise ValueError("Permutation item and domain sizes are invalid.")
+        if len(key) != 32:
+            raise ValueError("Position key must contain 32 bytes.")
+        end = item_count if stop is None else stop
+        if start < 0 or end < start or end > item_count:
+            raise ValueError("Permutation slice is outside its range.")
+        bits = max(2, (domain_size - 1).bit_length())
+        if bits % 2:
+            bits += 1
+        half_bits = bits // 2
+        mask = (1 << half_bits) - 1
+        tables = cls._feistel_round_tables(bits, key)
+        table_arrays = [np.asarray(table, dtype=np.uint32) for table in tables]
+
+        def transform(values):
+            left = values >> half_bits
+            right = values & mask
+            for table in table_arrays:
+                left, right = right, (left ^ table[right]).astype(np.uint64) & mask
+            return (left << half_bits) | right
+
+        values = np.arange(start, end, dtype=np.uint64)
+        mapped = transform(values)
+        while np.any(mapped >= domain_size):
+            outside = mapped >= domain_size
+            mapped[outside] = transform(mapped[outside])
+        return mapped.astype(np.int64)
 
     @classmethod
     def permuted_index(

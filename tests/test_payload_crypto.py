@@ -1,5 +1,6 @@
 
 import pytest
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from infosec_toolkit.core.payload_codec import PayloadCodec
 from infosec_toolkit.core.payload_crypto import PayloadCrypto
@@ -93,3 +94,37 @@ def test_permutation_is_reproducible_with_the_same_key():
     ]
 
     assert first == second
+
+
+def test_v2_derives_distinct_encryption_and_position_keys():
+    salt = b"s" * PayloadCrypto.SALT_SIZE
+    position_key = PayloadCrypto.derive_position_key(PASSWORD, salt, PayloadCrypto.VERSION)
+    encryption_key = PayloadCrypto.derive_encryption_key(PASSWORD, salt, PayloadCrypto.VERSION)
+    assert len(position_key) == 32
+    assert len(encryption_key) == 32
+    assert position_key != encryption_key
+
+
+def test_legacy_v1_envelope_remains_decryptable():
+    plaintext = b"legacy envelope payload"
+    salt = b"\x42" * PayloadCrypto.SALT_SIZE
+    nonce = b"\x24" * PayloadCrypto.NONCE_SIZE
+    ciphertext_size = len(plaintext) + PayloadCrypto.TAG_SIZE
+    header = PayloadCrypto.HEADER.pack(
+        PayloadCrypto.MAGIC, PayloadCrypto.LEGACY_VERSION, ciphertext_size,
+        PayloadCrypto.MEMORY_COST_KIB, PayloadCrypto.ITERATIONS, PayloadCrypto.LANES, 0,
+    )
+    legacy_key = PayloadCrypto.derive_key(PASSWORD, salt)
+    aad = header + salt + nonce
+    envelope = aad + AESGCM(legacy_key).encrypt(nonce, plaintext, aad)
+    assert PayloadCrypto.decrypt(envelope, PASSWORD) == plaintext
+
+
+def test_vectorized_permutation_matches_scalar_cycle_walking():
+    key = b"v" * 32
+    item_count = 257
+    domain_size = 300
+    vector = PayloadCrypto.permuted_indices(item_count, domain_size, key)
+    scalar = [PayloadCrypto.permuted_index(index, domain_size, key) for index in range(item_count)]
+    assert vector.tolist() == scalar
+    assert len(set(vector.tolist())) == item_count

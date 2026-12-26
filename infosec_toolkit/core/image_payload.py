@@ -5,10 +5,12 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image, UnidentifiedImageError
+from PIL.PngImagePlugin import PngInfo
 
 from .image_capacity import ImageCapacityAnalyzer
 from .payload_codec import PayloadCodec
 from .payload_crypto import PayloadCrypto, PasswordRequiredError
+from .safe_io import exclusive_binary_file
 
 
 class ImagePayloadProcessor:
@@ -55,6 +57,17 @@ class ImagePayloadProcessor:
                         f"Image exceeds the {cls.MAX_IMAGE_PIXELS} pixel limit."
                     )
 
+                if image_format == "png":
+                    if int(getattr(image, "n_frames", 1)) > 1:
+                        raise ValueError(
+                            "Multi-frame APNG carriers are not supported for embedding; use a single-frame PNG."
+                        )
+                    with image_path.open("rb") as raw_stream:
+                        raw_header = raw_stream.read(29)
+                    if len(raw_header) >= 25 and raw_header[24] == 16:
+                        raise ValueError(
+                            "16-bit PNG carriers are not supported for embedding; use an 8-bit PNG to avoid precision loss."
+                        )
                 image.load()
 
                 preserve_alpha = image_format == "png" and (
@@ -126,41 +139,15 @@ class ImagePayloadProcessor:
         start_bit: int,
         key: bytes,
     ) -> bytes:
-        """Read encrypted bytes from password-derived pseudorandom positions."""
-
+        """Read encrypted bytes from reproducible keyed positions in batches."""
         available_channels = rgb_values.size - start_bit
         block_count = available_channels // 8
-
         if byte_count > block_count:
-            raise ValueError(
-                "Carrier image is too small for the encrypted payload."
-            )
-
-        bits = np.empty(
-            byte_count * 8,
-            dtype=np.uint8,
-        )
-
-        for byte_index in range(byte_count):
-            block_index = PayloadCrypto.permuted_index(
-                byte_index,
-                block_count,
-                key,
-            )
-
-            position = start_bit + block_index * 8
-
-            bits[
-                byte_index * 8:(byte_index + 1) * 8
-            ] = np.bitwise_and(
-                rgb_values[position:position + 8],
-                1,
-            )
-
-        return np.packbits(
-            bits,
-            bitorder="big",
-        ).tobytes()
+            raise ValueError("Carrier image is too small to contain the encrypted payload.")
+        indices = PayloadCrypto.permuted_indices(byte_count, block_count, key)
+        positions = start_bit + indices[:, None] * 8 + np.arange(8, dtype=np.int64)[None, :]
+        bits = (rgb_values[positions] & 1).astype(np.uint8).reshape(-1)
+        return np.packbits(bits, bitorder="big").tobytes()
 
     @classmethod
     def embed(
@@ -294,26 +281,18 @@ class ImagePayloadProcessor:
             )
 
             if encrypted_body:
-                placement_key = PayloadCrypto.derive_key(
+                placement_key = PayloadCrypto.derive_position_key(
                     placement_password,
                     envelope_info["salt"],
+                    envelope_info["version"],
                 )
 
                 grouped_bits = body_bits.reshape(-1, 8)
-
-                for byte_index, byte_bits in enumerate(grouped_bits):
-                    block_index = PayloadCrypto.permuted_index(
-                        byte_index,
-                        block_count,
-                        placement_key,
-                    )
-
-                    position = prefix_bits.size + block_index * 8
-
-                    rgb_values[position:position + 8] = (
-                        (rgb_values[position:position + 8] & 0xFE)
-                        | byte_bits
-                    )
+                indices = PayloadCrypto.permuted_indices(
+                    len(encrypted_body), block_count, placement_key
+                )
+                positions = prefix_bits.size + indices[:, None] * 8 + np.arange(8, dtype=np.int64)[None, :]
+                rgb_values[positions] = (rgb_values[positions] & 0xFE) | grouped_bits
 
         pixels[:, :, :3] = rgb_values.reshape(
             pixels.shape[0],
@@ -321,22 +300,38 @@ class ImagePayloadProcessor:
             3,
         )
 
-        output_path.parent.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
-        try:
-            Image.fromarray(pixels).save(
-                output_path,
-                format=image_format.upper(),
-            )
-
-        except Exception:
-            output_path.unlink(missing_ok=True)
-            raise
-
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        cls._save_preserving_metadata(carrier_path, pixels, output_path, image_format)
         return output_path
+
+    @staticmethod
+    def _save_preserving_metadata(
+        carrier_path: Path,
+        pixels: np.ndarray,
+        output_path: Path,
+        image_format: str,
+    ) -> None:
+        """Save a new carrier while retaining metadata that Pillow can preserve."""
+        kwargs: dict[str, object] = {}
+        with Image.open(carrier_path) as source:
+            if image_format == "png":
+                pnginfo = PngInfo()
+                for key, value in source.info.items():
+                    if isinstance(key, str) and isinstance(value, (str, int, float, bool)):
+                        pnginfo.add_text(key, str(value))
+                if getattr(pnginfo, "chunks", None):
+                    kwargs["pnginfo"] = pnginfo
+                for key in ("icc_profile", "exif", "dpi", "transparency", "gamma", "srgb", "chromaticity"):
+                    value = source.info.get(key)
+                    if value is not None:
+                        kwargs[key] = value
+            elif image_format == "bmp":
+                dpi = source.info.get("dpi")
+                if dpi is not None:
+                    kwargs["dpi"] = dpi
+        image = Image.fromarray(pixels)
+        with exclusive_binary_file(output_path) as output_file:
+            image.save(output_file, format=image_format.upper(), **kwargs)
 
     @classmethod
     def extract(
@@ -464,9 +459,10 @@ class ImagePayloadProcessor:
 
             salt = bootstrap[salt_start:salt_end]
 
-            placement_key = PayloadCrypto.derive_key(
+            placement_key = PayloadCrypto.derive_position_key(
                 placement_password,
                 salt,
+                encrypted_info["version"],
             )
 
             encrypted_body = cls._read_permuted_bytes(
@@ -512,7 +508,7 @@ class ImagePayloadProcessor:
                 f"Recovered file already exists: {output_path}"
             )
 
-        with output_path.open("xb") as output_file:
+        with exclusive_binary_file(output_path) as output_file:
             output_file.write(recovered["payload"])
 
         return output_path

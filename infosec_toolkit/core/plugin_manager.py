@@ -16,6 +16,7 @@ class PluginManager:
         self.package_name = package_name
         self.registry: dict[str, BasePlugin] = {}
         self.plugins: list[BasePlugin] = []
+        self.discovery_warnings: list[str] = []
 
     @staticmethod
     def _plugin_classes(module: ModuleType):
@@ -32,13 +33,20 @@ class PluginManager:
         """Import plugin modules and register their declared formats."""
         self.registry.clear()
         self.plugins.clear()
+        self.discovery_warnings.clear()
         package = import_module(self.package_name)
 
         for module_info in walk_packages(
             package.__path__,
             prefix=package.__name__ + ".",
         ):
-            module = import_module(module_info.name)
+            try:
+                module = import_module(module_info.name)
+            except Exception as error:
+                self.discovery_warnings.append(
+                    f"Plugin module {module_info.name!r} could not be loaded: {type(error).__name__}: {error}"
+                )
+                continue
             for candidate in self._plugin_classes(module):
                 plugin = candidate()
                 formats = tuple(
@@ -82,6 +90,12 @@ class PluginManager:
         if not matches:
             raise ValueError(f"Unsupported or unrecognized file format: {path.name}")
         if len(matches) > 1:
+            highest_priority = max(plugin.detection_priority for plugin, _ in matches)
+            matches = [
+                item for item in matches
+                if item[0].detection_priority == highest_priority
+            ]
+        if len(matches) > 1:
             names = ", ".join(plugin.name for plugin, _ in matches)
             raise ValueError(f"More than one plugin recognized {path.name}: {names}")
         return matches[0]
@@ -99,6 +113,15 @@ class PluginManager:
         if not self.registry:
             self.discover_plugins()
         return tuple(sorted(self.registry))
+
+    def get_supported_payload_formats(self) -> tuple[str, ...]:
+        if not self.registry:
+            self.discover_plugins()
+        return tuple(sorted({
+            value.lower().lstrip(".")
+            for plugin in self.plugins
+            for value in plugin.payload_formats
+        }))
 
     def get_plugins(self) -> tuple[BasePlugin, ...]:
         if not self.plugins:

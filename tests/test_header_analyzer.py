@@ -76,3 +76,24 @@ def test_wrong_format_is_rejected(tmp_path):
     path.write_text("plain text", encoding="utf-8")
     with pytest.raises(ValueError, match="does not match"):
         HeaderAnalyzer().analyze(path, "pdf")
+
+
+def test_pdf_detects_two_megabytes_of_appended_data(tmp_path):
+    path = tmp_path / "large-append.pdf"
+    # A minimal marker fixture keeps this test focused on reverse EOF scanning.
+    path.write_bytes(b"%PDF-1.7\n%%EOF\n" + b"X" * (2 * 1024 * 1024))
+    result = HeaderAnalyzer().analyze(path, "pdf")
+    assert result["appended_data"]["detected"] is True
+    assert result["appended_data"]["appended_bytes"] == 2 * 1024 * 1024 + 1
+
+
+def test_docx_detects_two_megabytes_of_appended_data(tmp_path):
+    path = tmp_path / "large-append.docx"
+    create_docx_package(path)
+    with path.open("ab") as output:
+        output.write(b"Z" * (2 * 1024 * 1024))
+    from infosec_toolkit.core.file_detector import FileDetector
+    assert FileDetector().detect(path) == "docx"
+    result = HeaderAnalyzer().analyze(path, "docx")
+    assert result["appended_data"]["detected"] is True
+    assert result["appended_data"]["appended_bytes"] == 2 * 1024 * 1024

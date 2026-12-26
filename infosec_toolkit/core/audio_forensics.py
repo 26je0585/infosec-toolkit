@@ -86,6 +86,60 @@ class AudioForensicsAnalyzer:
                         float(np.sum(power[mask])) / total_energy
                     ) * 100.0
 
+        # Track short-window signal levels so quiet/noisy regions are visible
+        # instead of collapsing the entire recording into one flatness value.
+        window_size = max(64, int(round(sample_rate_hz * 0.1)))
+        window_records: list[dict[str, float | int]] = []
+        window_rms_values: list[float] = []
+        max_windows = 500
+        hop = max(window_size, int(np.ceil(samples.size / max_windows)))
+        for start in range(0, samples.size, hop):
+            segment = values[start:start + window_size]
+            if segment.size == 0:
+                continue
+            segment_rms = float(np.sqrt(np.mean(segment ** 2)))
+            segment_mean = float(np.mean(segment))
+            centered_segment = segment - segment_mean
+            segment_flatness = 0.0
+            if segment.size >= 16 and np.any(centered_segment):
+                power = np.abs(np.fft.rfft(centered_segment * np.hanning(segment.size))) ** 2
+                power = power[1:]
+                if power.size and float(np.mean(power)) > 0:
+                    epsilon = np.finfo(np.float64).tiny
+                    segment_flatness = float(
+                        np.exp(np.mean(np.log(np.maximum(power, epsilon)))) / np.mean(power)
+                    )
+            window_rms_values.append(segment_rms)
+            window_records.append({
+                "start_seconds": round(start / sample_rate_hz, 4),
+                "duration_seconds": round(segment.size / sample_rate_hz, 4),
+                "rms_amplitude": round(segment_rms, 3),
+                "spectral_flatness": round(segment_flatness, 7),
+            })
+        estimated_noise_floor = (
+            float(np.percentile(window_rms_values, 10))
+            if window_rms_values else 0.0
+        )
+
+        # A phase reversal can appear as strong negative correlation between
+        # successive, aligned short windows. This is a cue for review only.
+        phase_window = max(128, int(round(sample_rate_hz * 0.25)))
+        phase_records: list[dict[str, float | int]] = []
+        for start in range(0, samples.size - 2 * phase_window + 1, phase_window):
+            left = values[start:start + phase_window]
+            right = values[start + phase_window:start + 2 * phase_window]
+            left = left - float(np.mean(left))
+            right = right - float(np.mean(right))
+            denominator = float(np.linalg.norm(left) * np.linalg.norm(right))
+            correlation = float(np.dot(left, right) / denominator) if denominator else 0.0
+            if correlation <= -0.6:
+                phase_records.append({
+                    "boundary_seconds": round((start + phase_window) / sample_rate_hz, 5),
+                    "adjacent_window_correlation": round(correlation, 7),
+                })
+                if len(phase_records) >= 100:
+                    break
+
         return {
             "mean_absolute_amplitude": round(mean_absolute, 3),
             "crest_factor": round(crest_factor, 6),
@@ -96,6 +150,18 @@ class AudioForensicsAnalyzer:
                 longest_zero_run / sample_rate_hz, 6
             ),
             "spectral_flatness": round(spectral_flatness, 8),
+            "windowed_noise_floor": {
+                "window_duration_seconds": round(window_size / sample_rate_hz, 5),
+                "window_count": len(window_records),
+                "tenth_percentile_rms_estimate": round(estimated_noise_floor, 3),
+                "windows": window_records,
+                "note": "A low-window RMS estimate is a relative noise-floor indicator, not a calibrated measurement.",
+            },
+            "phase_discontinuities": {
+                "window_duration_seconds": round(phase_window / sample_rate_hz, 5),
+                "possible_reversals": phase_records,
+                "note": "Strong negative correlation between adjacent windows may indicate a phase reversal; periodic material can create false positives.",
+            },
             "frequency_band_energy_percent": {
                 name: round(value, 4)
                 for name, value in band_energy_percent.items()
