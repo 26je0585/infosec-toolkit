@@ -4,7 +4,7 @@
 
 - `cli.py`: command-line commands, compact terminal report and interactive menu.
 - `core/plugin_interface.py`: abstract plugin contract for formats, detection, analysis, embedding and extraction.
-- `core/plugin_manager.py`: runtime package discovery, detection-priority handling and plugin-load warnings.
+- `core/plugin_manager.py`: runtime package discovery, installed `infosec_toolkit.plugins` entry-point discovery, detection-priority handling and plugin-load warnings.
 - `core/payload_processor.py`: delegates carrier operations to the selected plugin; it has no per-format dispatch table.
 - `core/payload_workflow.py`: shared encryption/decryption and safe recovery workflow.
 - `core/payload_codec.py`: legacy payload package, filename policy, size validation and CRC32.
@@ -26,8 +26,9 @@
 5. Set `detection_priority` when a specialised text-like format might also match the generic TXT fallback. More-specific detectors should win.
 6. Declare `payload_formats` only for formats that truly support both payload operations.
 7. Add positive, negative, malformed-input, size-boundary and round-trip tests for each claimed operation.
+8. Optionally publish the plugin class under the `infosec_toolkit.plugins` Python entry-point group in the installed distribution metadata.
 
-The plugin manager uses `pkgutil.walk_packages` and imports discovered modules. Import or registration failures are recorded and displayed as warnings. Duplicate format claims are rejected. A plugin can be added without changing the payload processor's dispatch logic.
+The plugin manager uses `pkgutil.walk_packages` for built-ins and Python entry points for installed third-party plugins. Import or registration failures are recorded and displayed as warnings. Duplicate format claims are rejected. A plugin can be installed without changing the payload processor or core dispatch logic. Loading plugins imports and executes their Python code, so only install trusted plugins.
 
 ## Data flow
 

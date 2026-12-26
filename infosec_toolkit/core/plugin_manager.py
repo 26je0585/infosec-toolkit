@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from importlib import import_module
+from importlib.metadata import entry_points
 from inspect import isclass
 from pkgutil import walk_packages
 from pathlib import Path
@@ -29,8 +30,35 @@ class PluginManager:
             ):
                 yield candidate
 
+    def _register_plugin(self, plugin: BasePlugin, source: str) -> None:
+        if not isinstance(plugin, BasePlugin):
+            raise TypeError(f"Entry point {source!r} did not provide a BasePlugin instance.")
+        if any(type(existing) is type(plugin) for existing in self.plugins):
+            return
+        formats = tuple(
+            value.lower().lstrip(".")
+            for value in plugin.supported_formats
+        )
+        if not formats or any(not value for value in formats):
+            raise ValueError(f"Plugin {plugin.name!r} declares an empty format.")
+        if len(set(formats)) != len(formats):
+            raise ValueError(f"Plugin {plugin.name!r} declares a format more than once.")
+        duplicates = [value for value in formats if value in self.registry]
+        if duplicates:
+            other = self.registry[duplicates[0]]
+            raise ValueError(
+                f"Duplicate plugin for {duplicates[0]}: {other.name} and {plugin.name}."
+            )
+        for file_format in formats:
+            self.registry[file_format] = plugin
+        self.plugins.append(plugin)
+
     def discover_plugins(self) -> dict[str, BasePlugin]:
-        """Import plugin modules and register their declared formats."""
+        """Discover built-in modules and installed ``infosec_toolkit.plugins`` entry points.
+
+        Third-party plugins are trusted Python code: loading an entry point imports
+        and executes its module. Install only plugins from sources you trust.
+        """
         self.registry.clear()
         self.plugins.clear()
         self.discovery_warnings.clear()
@@ -49,26 +77,32 @@ class PluginManager:
                 continue
             for candidate in self._plugin_classes(module):
                 try:
-                    plugin = candidate()
-                    formats = tuple(
-                        value.lower().lstrip(".")
-                        for value in plugin.supported_formats
-                    )
-                    if not formats or any(not value for value in formats):
-                        raise ValueError(f"Plugin {plugin.name!r} declares an empty format.")
-                    duplicates = [value for value in formats if value in self.registry]
-                    if duplicates:
-                        other = self.registry[duplicates[0]]
-                        raise ValueError(
-                            f"Duplicate plugin for {duplicates[0]}: {other.name} and {plugin.name}."
-                        )
-                    for file_format in formats:
-                        self.registry[file_format] = plugin
-                    self.plugins.append(plugin)
+                    self._register_plugin(candidate(), module_info.name)
                 except Exception as error:
                     self.discovery_warnings.append(
                         f"Plugin class {candidate.__name__!r} could not be registered: {type(error).__name__}: {error}"
                     )
+
+        try:
+            for entry_point in entry_points(group="infosec_toolkit.plugins"):
+                try:
+                    loaded = entry_point.load()
+                    if isinstance(loaded, type) and issubclass(loaded, BasePlugin):
+                        plugin = loaded()
+                    elif isinstance(loaded, BasePlugin):
+                        plugin = loaded
+                    else:
+                        raise TypeError("Entry point must resolve to a BasePlugin class or instance.")
+                    self._register_plugin(plugin, entry_point.name)
+                except Exception as error:
+                    self.discovery_warnings.append(
+                        f"External plugin {entry_point.name!r} could not be loaded: {type(error).__name__}: {error}"
+                    )
+        except Exception as error:
+            self.discovery_warnings.append(
+                f"External plugin entry-point discovery failed: {type(error).__name__}: {error}"
+            )
+
         return self.registry
 
     def detect_file(self, file_path: Path) -> tuple[BasePlugin, str]:

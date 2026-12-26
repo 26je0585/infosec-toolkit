@@ -62,9 +62,10 @@ def test_wav_analysis_uses_configured_bounded_window(monkeypatch, tmp_path: Path
     monkeypatch.setattr(AudioPlugin, "MAX_ANALYSIS_FRAMES", 256)
     report = AudioPlugin().analyze(carrier)
     assert report["audio"]["frame_count"] == 10_000
-    assert report["signal_analysis"]["sample_count_per_channel"] == 256
-    assert report["signal_analysis"]["analysis_truncated"] is True
+    assert report["signal_analysis"]["sample_count_per_channel"] == 10_000
+    assert report["signal_analysis"]["analysis_truncated"] is False
     assert report["signal_analysis"]["analysis_frame_limit"] == 256
+    assert report["signal_analysis"]["analysis_window_count"] == 40
 
 
 def test_encrypted_zip_member_is_reported_and_other_members_are_checked(tmp_path: Path) -> None:
@@ -113,7 +114,7 @@ def test_malformed_docx_cli_error_is_one_line_without_traceback(tmp_path: Path, 
 
 def test_menu_lists_analysis_and_payload_formats_separately(monkeypatch, capsys) -> None:
     import builtins
-    choices = iter(["4", "", "5"])
+    choices = iter(["4", "", "6"])
     monkeypatch.setattr(builtins, "input", lambda prompt="": next(choices))
     result = main([])
     output = capsys.readouterr().out

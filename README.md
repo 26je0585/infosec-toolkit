@@ -8,7 +8,7 @@ A Python command-line application for content-based media identification, forens
 
 ### Content-based identification and plugins
 
-- Identifies files from signatures and structural checks instead of trusting file extensions alone.
+- Identifies files from signatures and structural checks instead of trusting file extensions alone. Image analysis includes PNG, BMP, JPEG, GIF, TIFF and WebP; GIF/TIFF/WebP are read-only and use first-frame pixel/LSB metrics for multi-frame files.
 - Dynamically discovers plugins below `infosec_toolkit/plugins/` through a common interface (`supported_formats`, `detect_format`, `analyze`, `embed`, `extract`).
 - Routes payload operations through plugins; no per-format dispatch table is required in the payload processor.
 - Separates analysis formats from payload-capable carrier formats. JPEG is analysis-only. ZIP and supported video formats provide analysis and payload operations.
@@ -18,14 +18,17 @@ A Python command-line application for content-based media identification, forens
 
 | Format | Analysis highlights | Payload operations |
 |---|---|---|
-| PNG | Dimensions, colour mode, transparency, metadata, pixel/channel statistics, histograms, entropy, RGB bit planes, interleaved/bit-order LSB scans, PNG chunks/CRCs and appended data | Embed and extract |
+| PNG | Dimensions, colour mode, transparency, metadata, pixel/channel statistics, histograms, entropy, RGB bit planes, interleaved/bit-order LSB scans, chi-square LSB pair screening, PNG chunks/CRCs and appended data | Embed and extract |
 | BMP | Dimensions, DIB/file-header fields, row stride, pixel offset, colour/channel statistics, bit planes, LSB scans and trailing data | Embed and extract |
 | JPEG | Marker and segment structure, EXIF/metadata, bounded LSB/signature indicators and data after EOI | Analysis only |
+| GIF | Decoded pixel/channel statistics, transparency, metadata and frame count; first-frame LSB screening | Analysis only |
+| TIFF | Decoded pixel/channel statistics, EXIF/metadata and page/frame count; first-frame LSB screening | Analysis only |
+| WebP | Decoded pixel/channel statistics, metadata, frame count and RIFF declared-size check; first-frame LSB screening | Analysis only |
 | WAV | RIFF chunks, LIST/INFO and Broadcast-WAV metadata, PCM properties, amplitude/RMS/peak/clipping, FFT, spectral centroid/rolloff, band energy, spectrogram, echo/repetition, phase/noise indicators, per-channel and interleaved LSB scans | Embed and extract |
 | TXT/MD/CSV/JSON | Encoding, character/word/line counts, zero-width characters, bidi controls, homoglyph/confusable characters, mixed scripts, unusual whitespace, ESC and other control characters | Embed and extract using zero-width Unicode markers |
 | PDF | Metadata, pages, text statistics, white/invisible/tiny/off-page text indicators, annotations/comments, forms, attachments, bounded attachment inspection, JavaScript/open-action and revision indicators | Embed and extract using a file attachment |
 | DOCX | Metadata, body/header/footer/notes/comments, hidden and white/tiny text, Unicode tricks, tracked changes, fonts/styles, hyperlinks, bookmarks, embedded objects, relationships and package structure | Embed and extract using a typed custom package part |
-| ZIP | Member listing, CRC checks, encrypted-member reporting, duplicate/suspicious names, timestamps, compression ratios, symlinks, nested archives, prefix/gap/trailing byte ranges and central/local-header checks | Embed and extract using a dedicated archive member |
+| ZIP | Member listing, bounded leading-byte file-signature checks, CRC checks, encrypted-member reporting, duplicate/suspicious names, timestamps, compression ratios, symlinks, nested archives, prefix/gap/trailing byte ranges and central/local-header checks | Embed and extract using a dedicated archive member |
 | MP4/MOV/MKV/WebM/AVI | Codec/container metadata, dimensions, duration/frame rate, sampled frame statistics, frame-LSB scans, audio-stream indicators and container structure | Embed and extract using lossless FFV1 Matroska output |
 
 ### Image inspection exports
@@ -36,7 +39,7 @@ A Python command-line application for content-based media identification, forens
 
 ### Audio and video inspection
 
-- WAV analysis reads a bounded sample (up to 100,000 frames and eight channels by default) while still reporting the complete file duration and format metadata. Reports clearly state when analysis was bounded.
+- WAV analysis processes the complete recording in bounded windows (100,000 frames per window by default, up to eight channels). This keeps memory use predictable without stopping after the first few seconds; the report records the window size and count.
 - `--spectrogram path.png` exports a WAV spectrogram through the audio plugin.
 - Video analysis samples frames at evenly spaced positions and checks video/audio/container indicators under configured file, frame, pixel and audio limits.
 - `--video-frames DIR` exports up to 12 evenly spaced PNG frame previews for human browsing.
@@ -56,7 +59,7 @@ It does **not** print full histograms, raw sample arrays, page text, or large pe
 
 | Carrier | Method | Important limits/notes |
 |---|---|---|
-| PNG/BMP | RGB LSB; alpha is not modified | Capacity is calculated before writing. Supported PNG transparency is converted to RGBA while preserving alpha; unsupported lossy source modes/frames are rejected or warned rather than silently changed. |
+| PNG/BMP | RGB LSB | PNG transparency is preserved. BMP payload embedding accepts 24-bit RGB BMP only; palette, grayscale and 32-bit BMP carriers are rejected rather than silently changing their pixel mode or dropping alpha. |
 | WAV | One LSB per integer PCM sample | Supports 8/16/24/32-bit PCM; rejects unsupported encodings and insufficient capacity. |
 | TXT-family | Zero-width Unicode package markers | 2 MiB payload limit and 64 MiB encoded-carrier limit; detectable by Unicode-aware inspection. |
 | PDF/DOCX | Embedded attachment/custom package part | Payload bytes are stored without recompression where required for reliable recovery; document and attachment processing are bounded. |
@@ -68,9 +71,8 @@ The common payload workflow supports optional password protection:
 - Argon2id derives key material from the password and a fresh random salt.
 - AES-256-GCM encrypts and authenticates the payload envelope.
 - The 16-byte salt, 12-byte nonce, version and KDF parameters are stored and authenticated.
-- Version 2 derives separate encryption and position-selection keys with HKDF-SHA256.
-- HMAC-SHA256-based keyed permutations provide reproducible pseudorandom placement; extraction must reproduce the same positions.
-- Legacy version-1 encrypted envelopes remain readable.
+- Version 3 derives separate encryption and position-selection keys with HKDF-SHA256. The position key drives an AES-CTR deterministic CSPRNG; unbiased rejection sampling and a partial Fisher-Yates selection choose unique channel blocks.
+- Existing version-1 and version-2 encrypted carriers remain readable with their original placement algorithms. Newly created protected image/video carriers use version 3.
 - Unsafe names are rejected and output files are created exclusively (no overwrite).
 - `extract --require-encrypted` refuses plaintext packages rather than silently accepting a carrier that has been swapped for an unprotected one.
 
@@ -98,6 +100,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
+python -m pip install -r requirements-dev.txt
 python -m infosec_toolkit --help
 ```
 
@@ -151,7 +154,7 @@ python -m infosec_toolkit embed samples/carriers/sample.png samples/payloads/sec
 python -m infosec_toolkit extract outputs/embedded-protected.png --output-dir outputs/recovered --require-encrypted
 ```
 
-The password is requested through hidden terminal input. Use a new output path; existing files are not overwritten.
+The password is requested through hidden terminal input. Use a new output path; existing files are not overwritten. The prompt refuses non-interactive stdin to avoid accidentally echoing a password.
 
 ### Compare video after re-encoding
 
@@ -168,7 +171,7 @@ A protected original prompts for its password. The comparison reports whether th
 python -m infosec_toolkit
 ```
 
-The menu separates analysis formats from formats that support payload embedding/extraction.
+The menu separates analysis formats from payload-capable formats, offers detailed analysis output and includes video re-encoding verification. On interactive terminals, long analysis stages display a progress indicator. `--version` prints the installed CLI version.
 
 ## Project structure
 
@@ -176,7 +179,9 @@ The menu separates analysis formats from formats that support payload embedding/
 infosec-toolkit/
 ├── README.md
 ├── pyproject.toml
-├── requirements.txt
+├── requirements.txt          # Runtime dependencies
+├── requirements-dev.txt      # Test dependencies
+├── .github/workflows/tests.yml
 ├── .gitignore
 ├── scripts/
 │   └── remove-committed-local-venv.ps1
@@ -209,9 +214,10 @@ infosec-toolkit/
 - Encrypted PDF content is not decrypted by analysis. Attachment inspection is size-bounded and unsupported compressed streams are reported rather than expanded without limit.
 - ZIP and DOCX are inspected without extracting untrusted members to arbitrary file paths. Nested archive recursion has depth and byte budgets.
 - Video analysis samples frames and at most a bounded audio segment. Video payloads use lossless FFV1 output; lossy re-encoding may destroy them.
-- WAV analysis uses bounded frame/channel samples and reports when sampling is truncated.
+- WAV analysis streams the complete recording in bounded windows. Video analysis still samples frames and a bounded audio segment; its coverage limits are reported.
 - ExifTool is optional. Install it separately and put `exiftool` on `PATH` to enable the live external metadata check.
-- Microsoft Word itself is not bundled. DOCX output is also checked with standard package readers; perform one final open/save check in Word on the target Windows environment before submission.
+- Microsoft Word itself is not bundled. DOCX output is checked with standard package readers; perform one final open/save check in Word on the target Windows environment before submission.
+- Third-party plugins can be installed using the `infosec_toolkit.plugins` Python entry-point group. Plugin modules are imported and executed as code; install only plugins from trusted publishers.
 
 ## Git hygiene after earlier local-environment export
 

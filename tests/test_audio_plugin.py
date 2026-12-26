@@ -128,7 +128,7 @@ def test_autocorrelation_detects_one_millisecond_echo():
 
 
 def test_audio_lsb_stream_scanner_finds_printable_payload_and_signature():
-    marker = b"%PDF-1.7 Hidden"
+    marker = b"%PDF-1.7 Hidden Payload"
     bits = np.unpackbits(np.frombuffer(marker, dtype=np.uint8), bitorder="big")
     low_bytes = (np.arange(bits.size, dtype=np.uint8) & 0xFE) | bits
     result = AudioPlugin._lsb_stream_scan(low_bytes)

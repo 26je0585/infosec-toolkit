@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import logging
 import sys
 from getpass import getpass
 from pathlib import Path
@@ -21,6 +22,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Multi-Format Steganography and Digital Forensics Toolkit",
         epilog="Run without a command to open the interactive menu.",
     )
+    parser.add_argument("--version", action="version", version="%(prog)s 1.0.0")
     commands = parser.add_subparsers(dest="command")
 
     analyze = commands.add_parser("analyze", aliases=["analyse"], help="Run complete forensic analysis.")
@@ -55,6 +57,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+
+def _run_with_progress(message: str, operation):
+    """Show a Rich status spinner on an interactive terminal, never in pipes/tests."""
+    if not getattr(sys.stdout, "isatty", lambda: False)():
+        return operation()
+    try:
+        from rich.console import Console
+    except ImportError:
+        return operation()
+    console = Console(file=sys.stdout, highlight=False, soft_wrap=True)
+    with console.status(f"[cyan]{sanitize_terminal_text(message)}...[/cyan]", spinner="dots"):
+        return operation()
+
 def _run_analysis(args: argparse.Namespace) -> dict[str, Any]:
     manager = PluginManager()
     manager.discover_plugins()
@@ -70,7 +85,10 @@ def _run_analysis(args: argparse.Namespace) -> dict[str, Any]:
     for warning in manager.discovery_warnings:
         print(f"Plugin warning: {sanitize_terminal_text(warning)}", file=sys.stderr)
 
-    findings = plugin.analyze(args.file)
+    findings = _run_with_progress(
+        f"Analysing {detected_format.upper()} content and forensic indicators",
+        lambda: plugin.analyze(args.file),
+    )
     bit_planes = getattr(args, "bit_planes", None)
     if bit_planes is not None:
         exporter = getattr(plugin, "export_bit_planes", None)
@@ -106,9 +124,15 @@ def _run_analysis(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError("The selected audio plugin does not provide spectrogram export.")
         exporter(args.file, spectrogram)
         print(f"Spectrogram image saved to: {sanitize_terminal_text(spectrogram)}")
-    findings["header_analysis"] = HeaderAnalyzer().analyze(args.file, detected_format)
+    findings["header_analysis"] = _run_with_progress(
+        "Checking headers, appended data and embedded signatures",
+        lambda: HeaderAnalyzer().analyze(args.file, detected_format),
+    )
     if not args.no_exiftool:
-        findings["external_metadata"] = ExifToolAnalyzer().analyze(args.file)
+        findings["external_metadata"] = _run_with_progress(
+            "Inspecting external metadata with ExifTool when available",
+            lambda: ExifToolAnalyzer().analyze(args.file),
+        )
 
     print()
     if getattr(args, "full_report", False):
@@ -126,6 +150,8 @@ def _run_analysis(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _request_new_password() -> str:
+    if not sys.stdin.isatty():
+        raise ValueError("Password entry requires an interactive terminal so the password is not echoed.")
     password = getpass("New payload password: ")
     confirmation = getpass("Confirm payload password: ")
     if password != confirmation:
@@ -164,6 +190,8 @@ def _run_extraction(args: argparse.Namespace) -> Path:
             require_encrypted=getattr(args, "require_encrypted", False),
         )
     except PasswordRequiredError:
+        if not sys.stdin.isatty():
+            raise ValueError("Password entry requires an interactive terminal so the password is not echoed.")
         password = getpass("Enter payload password: ")
         if not password:
             raise ValueError("A password is required to extract this payload.")
@@ -246,7 +274,8 @@ def _print_interactive_menu() -> None:
         ("2", "Embed a payload", "Create a new carrier copy"),
         ("3", "Extract a payload", "Recover the original file"),
         ("4", "List supported formats", "See analysis and payload capabilities"),
-        ("5", "Exit", "Close the toolkit"),
+        ("5", "Verify video re-encoding", "Check whether a payload survives a supplied re-encode"),
+        ("6", "Exit", "Close the toolkit"),
     ]
     try:
         from rich import box
@@ -272,7 +301,7 @@ def _interactive_menu() -> int:
     while True:
         _print_interactive_menu()
         try:
-            choice = input("\nChoose an option [1-5]: ").strip()
+            choice = input("\nChoose an option [1-6]: ").strip()
         except EOFError:
             print("\nGoodbye.")
             return 0
@@ -281,6 +310,7 @@ def _interactive_menu() -> int:
                 file_path = Path(input("File to analyse: ").strip().strip('"'))
                 report_path = input("JSON report path (Enter to skip): ").strip().strip('"')
                 text_path = input("Text report path (Enter to skip): ").strip().strip('"')
+                detailed = input("Show detailed technical report? [y/N]: ").strip().lower() in {"y", "yes"}
                 args = argparse.Namespace(
                     file=file_path,
                     report=Path(report_path) if report_path else None,
@@ -292,7 +322,7 @@ def _interactive_menu() -> int:
                     lsb_bit_order="both",
                     spectrogram=None,
                     video_frames=None,
-                    full_report=False,
+                    full_report=detailed,
                 )
                 _run_analysis(args)
             elif choice == "2":
@@ -318,17 +348,26 @@ def _interactive_menu() -> int:
                 for warning in manager.discovery_warnings:
                     print(f"Plugin warning: {sanitize_terminal_text(warning)}", file=sys.stderr)
             elif choice == "5":
+                original = Path(input("Original embedded MKV file: ").strip().strip('"'))
+                reencoded = Path(input("Re-encoded video file: ").strip().strip('"'))
+                report_raw = input("JSON report path (Enter to skip): ").strip().strip('"')
+                _run_video_verification(argparse.Namespace(
+                    original_embedded=original,
+                    reencoded=reencoded,
+                    report=Path(report_raw) if report_raw else None,
+                ))
+            elif choice == "6":
                 print("Goodbye.")
                 return 0
             else:
-                print("Please choose a number from 1 to 5.")
+                print("Please choose a number from 1 to 6.")
         except EOFError:
             print("\nGoodbye.")
             return 0
         except Exception as error:
             # CLI and menu errors are intentionally one line; a traceback is
             # reserved for an explicit developer/debugging session.
-            print(f"\nError: {sanitize_terminal_text(type(error).__name__ + ': ' + str(error))}", file=sys.stderr)
+            print(f"\nError: {sanitize_terminal_text(str(error))}", file=sys.stderr)
         try:
             input("\nPress Enter to return to the menu...")
         except EOFError:
@@ -342,11 +381,14 @@ def main(argv: list[str] | None = None) -> int:
         return _interactive_menu()
 
     # Preserve the original shorthand: `python -m infosec_toolkit.cli file.png`.
-    commands = {"analyze", "analyse", "embed", "extract", "verify-video", "-h", "--help"}
+    commands = {"analyze", "analyse", "embed", "extract", "verify-video", "-h", "--help", "--version"}
     if arguments[0] not in commands:
         arguments.insert(0, "analyze")
 
     PayloadProcessor.last_discovery_warnings = []
+    # Keep third-party PDF parser diagnostics out of the interactive output;
+    # the CLI translates failures into concise, user-facing messages.
+    logging.getLogger("pypdf").setLevel(logging.CRITICAL)
     parser = build_parser()
     args = parser.parse_args(arguments)
     try:
@@ -363,7 +405,7 @@ def main(argv: list[str] | None = None) -> int:
         for warning in PayloadProcessor.last_discovery_warnings:
             print(f"Plugin warning: {sanitize_terminal_text(warning)}", file=sys.stderr)
         print(
-            f"Error: {sanitize_terminal_text(type(error).__name__ + ': ' + str(error))}",
+            f"Error: {sanitize_terminal_text(str(error))}",
             file=sys.stderr,
         )
         return 2

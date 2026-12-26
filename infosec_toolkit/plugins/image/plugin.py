@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import struct
 import zlib
@@ -32,7 +33,9 @@ class ImagePlugin(BasePlugin):
 
     @property
     def supported_formats(self) -> tuple[str, ...]:
-        return ("png", "bmp", "jpeg")
+        # GIF, TIFF and WebP are analysis-only. Payload embedding remains
+        # deliberately limited to PNG/BMP where the carrier layout is controlled.
+        return ("png", "bmp", "jpeg", "gif", "tiff", "webp")
 
     @property
     def payload_formats(self) -> tuple[str, ...]:
@@ -50,6 +53,16 @@ class ImagePlugin(BasePlugin):
                 return "bmp"
             if header.startswith(b"\xff\xd8\xff"):
                 return "jpeg"
+            if header.startswith((b"GIF87a", b"GIF89a")):
+                return "gif"
+            if header[:4] in {b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"}:
+                return "tiff"
+            if header[:4] == b"RIFF" and len(header) >= 8:
+                # RIFF's form type is at bytes 8–11; read it separately below.
+                with Path(carrier_path).open("rb") as stream:
+                    riff_header = stream.read(12)
+                if len(riff_header) == 12 and riff_header[8:12] == b"WEBP":
+                    return "webp"
         except OSError:
             return None
         return None
@@ -72,6 +85,67 @@ class ImagePlugin(BasePlugin):
             return float(value)
         except (TypeError, ValueError):
             return str(value)
+
+    @staticmethod
+    def _regularized_gamma_q(shape: float, value: float) -> float:
+        """Regularized upper incomplete gamma for chi-square tail probabilities."""
+        if shape <= 0 or value < 0:
+            return 1.0
+        if value == 0:
+            return 1.0
+        log_factor = -value + shape * math.log(value) - math.lgamma(shape)
+        epsilon = 1e-12
+        tiny = 1e-300
+        if value < shape + 1.0:
+            term = 1.0 / shape
+            total = term
+            current = shape
+            for _ in range(10_000):
+                current += 1.0
+                term *= value / current
+                total += term
+                if abs(term) <= abs(total) * epsilon:
+                    break
+            lower = total * math.exp(log_factor)
+            return min(1.0, max(0.0, 1.0 - lower))
+
+        b = value + 1.0 - shape
+        c = 1.0 / tiny
+        d = 1.0 / max(b, tiny)
+        fraction = d
+        for index in range(1, 10_001):
+            coefficient = -index * (index - shape)
+            b += 2.0
+            d = coefficient * d + b
+            if abs(d) < tiny:
+                d = tiny
+            c = b + coefficient / c
+            if abs(c) < tiny:
+                c = tiny
+            d = 1.0 / d
+            delta = d * c
+            fraction *= delta
+            if abs(delta - 1.0) <= epsilon:
+                break
+        return min(1.0, max(0.0, math.exp(log_factor) * fraction))
+
+    @classmethod
+    def _lsb_pair_chi_square(cls, histogram: np.ndarray) -> dict[str, Any]:
+        """Compute a classic even/odd value-pair LSB equalisation indicator."""
+        even = histogram[0::2].astype(np.float64)
+        odd = histogram[1::2].astype(np.float64)
+        pair_totals = even + odd
+        active = pair_totals > 0
+        degrees = int(np.count_nonzero(active))
+        statistic = float(np.sum(((even[active] - odd[active]) ** 2) / pair_totals[active])) if degrees else 0.0
+        probability = cls._regularized_gamma_q(degrees / 2.0, statistic / 2.0) if degrees else None
+        return {
+            "chi_square_statistic": round(statistic, 6),
+            "degrees_of_freedom": degrees,
+            "p_value": round(probability, 8) if probability is not None else None,
+            "sample_count": int(histogram.sum()),
+            "interpretation": "A high p-value can be consistent with even/odd pair equalisation, including LSB replacement, but natural images can produce similar results. Treat as a screening indicator only.",
+        }
 
     @staticmethod
     def _entropy(histogram: np.ndarray) -> float:
@@ -122,6 +196,7 @@ class ImagePlugin(BasePlugin):
                 "transition_rate": round(transitions / max(1, total - 1), 7),
                 "interpretation": "A statistical indicator only; it does not prove hidden data.",
             },
+            "lsb_pair_chi_square": ImagePlugin._lsb_pair_chi_square(histogram),
             "bit_planes": bit_planes,
             "histogram_256_bins": histogram.tolist(),
         }
@@ -463,6 +538,36 @@ class ImagePlugin(BasePlugin):
         }
 
     @staticmethod
+    def _generic_image_structure(path: Path, image_format: str, image: Image.Image) -> dict[str, Any]:
+        """Return safe container facts for GIF/TIFF/WebP without claiming deep parsing."""
+        result: dict[str, Any] = {
+            "valid_signature": True,
+            "container_format": image_format,
+            "file_size_bytes": path.stat().st_size,
+            "frame_count": int(getattr(image, "n_frames", 1)),
+            "metadata_fields": sorted(str(key) for key in image.info.keys()),
+            "deep_container_validation": "not implemented for this format",
+            "warnings": [],
+        }
+        if image_format == "webp":
+            with path.open("rb") as stream:
+                header = stream.read(12)
+            if len(header) == 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+                declared_size = int.from_bytes(header[4:8], "little") + 8
+                result["declared_container_size_bytes"] = declared_size
+                result["declared_size_matches"] = declared_size == path.stat().st_size
+                if declared_size < path.stat().st_size:
+                    result["appended_data_detected"] = True
+                    result["trailing_bytes"] = path.stat().st_size - declared_size
+                    result["warnings"].append("WebP RIFF size is smaller than the physical file; trailing data may be present.")
+                elif declared_size > path.stat().st_size:
+                    result["warnings"].append("WebP RIFF size exceeds the physical file; the container may be truncated.")
+        if result["frame_count"] > 1:
+            result["warnings"].append("Pixel and LSB metrics describe the first frame only; remaining frames are counted but not exhaustively scanned.")
+        result["note"] = "Basic format identification and decoded pixel/metadata analysis were performed. This is not a full GIF/TIFF/WebP chunk or directory forensic parser."
+        return result
+
+    @staticmethod
     def _lsb_stream_scan(image: Image.Image) -> dict[str, Any]:
         """Scan per-channel and interleaved RGB/BGR/alpha LSB streams."""
         signatures_map = (
@@ -479,10 +584,14 @@ class ImagePlugin(BasePlugin):
             bounded = np.asarray(values, dtype=np.uint8).reshape(-1)[:limit]
             bits = (bounded >> bit_index) & 1
             packed = np.packbits(bits, bitorder=bitorder).tobytes()
-            strings = [
-                match.group(0).decode("ascii", "replace")[:120]
-                for match in re.finditer(rb"[ -~]{8,}", packed)
-            ][:10]
+            strings = []
+            for match in re.finditer(rb"[ -~]{16,}", packed):
+                candidate = match.group(0)[:120].decode("ascii", "replace")
+                alphanumeric_ratio = sum(character.isalnum() for character in candidate) / max(1, len(candidate))
+                if alphanumeric_ratio >= 0.55:
+                    strings.append(candidate)
+                if len(strings) >= 10:
+                    break
             found = [
                 {"type": label, "offset_bytes": offset}
                 for label, signature in signatures_map
@@ -578,7 +687,7 @@ class ImagePlugin(BasePlugin):
                 image.load()
                 image_format = (image.format or "").lower()
                 if image_format not in self.supported_formats:
-                    raise ValueError("The file is not a supported PNG, BMP or JPEG image.")
+                    raise ValueError("The file is not a supported PNG, BMP, JPEG, GIF, TIFF or WebP image.")
                 original_mode = image.mode
                 has_transparency = "A" in image.getbands() or "transparency" in image.info
                 analysis_image = image.convert("RGBA" if has_transparency else "RGB")
@@ -616,7 +725,8 @@ class ImagePlugin(BasePlugin):
                 structure = (
                     self._png_structure(carrier_path) if image_format == "png"
                     else self._bmp_structure(carrier_path) if image_format == "bmp"
-                    else self._jpeg_structure(carrier_path)
+                    else self._jpeg_structure(carrier_path) if image_format == "jpeg"
+                    else self._generic_image_structure(carrier_path, image_format, image)
                 )
                 frames = int(getattr(image, "n_frames", 1))
                 report = {
@@ -649,6 +759,8 @@ class ImagePlugin(BasePlugin):
                         "LSB and bit-plane statistics are screening indicators, not proof of concealed data.",
                         "Exact unique-color counting is skipped above the configured pixel threshold to control memory use.",
                         "GPS and camera-specific metadata are reported only when Pillow exposes them in a decoded form.",
+                        *(["Animated/multi-page image pixel and LSB metrics cover the first frame only."] if frames > 1 else []),
+                        *(["GIF/TIFF/WebP support is read-only; deep container-specific validation and payload embedding are not provided."] if image_format in {"gif", "tiff", "webp"} else []),
                     ],
                 }
                 return report

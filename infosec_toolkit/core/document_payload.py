@@ -120,8 +120,10 @@ class DocumentPayloadProcessor:
         if not isinstance(raw, (bytes, bytearray)):
             raise ValueError("PDF attachment raw stream is unavailable.")
         raw = bytes(raw)
-        if len(raw) > 32 * 1024 * 1024:
-            raise ValueError("PDF attachment compressed stream exceeds the 32 MB safety limit.")
+        # Extraction must accept the same bounded size as embedding. The
+        # compressed representation is subject to the same 128 MiB cap.
+        if len(raw) > limit:
+            raise ValueError("PDF attachment compressed stream exceeds the configured safety limit.")
         filter_value = stream.get("/Filter")
         if filter_value is None:
             decoded = raw
@@ -495,25 +497,13 @@ class DocumentPayloadProcessor:
         payload_path: Path,
         output_path: Path,
     ) -> Path:
-        suffix = Path(carrier_path).suffix.lower()
-
-        if suffix == ".pdf":
-            return cls.embed_pdf(
-                carrier_path,
-                payload_path,
-                output_path,
-            )
-
-        if suffix == ".docx":
-            return cls.embed_docx(
-                carrier_path,
-                payload_path,
-                output_path,
-            )
-
-        raise ValueError(
-            "Document payload processing supports PDF and DOCX carriers."
-        )
+        # Dispatch on validated carrier content, not its filename suffix.
+        detected_format = FileDetector().detect(Path(carrier_path))
+        if detected_format == "pdf":
+            return cls.embed_pdf(carrier_path, payload_path, output_path)
+        if detected_format == "docx":
+            return cls.embed_docx(carrier_path, payload_path, output_path)
+        raise ValueError("Document payload processing supports PDF and DOCX carriers.")
 
     @classmethod
     def extract(
@@ -521,20 +511,9 @@ class DocumentPayloadProcessor:
         carrier_path: Path,
         output_dir: Path,
     ) -> Path:
-        suffix = Path(carrier_path).suffix.lower()
-
-        if suffix == ".pdf":
-            return cls.extract_pdf(
-                carrier_path,
-                output_dir,
-            )
-
-        if suffix == ".docx":
-            return cls.extract_docx(
-                carrier_path,
-                output_dir,
-            )
-
-        raise ValueError(
-            "Document payload processing supports PDF and DOCX carriers."
-        )
+        detected_format = FileDetector().detect(Path(carrier_path))
+        if detected_format == "pdf":
+            return cls.extract_pdf(carrier_path, output_dir)
+        if detected_format == "docx":
+            return cls.extract_docx(carrier_path, output_dir)
+        raise ValueError("Document payload processing supports PDF and DOCX carriers.")

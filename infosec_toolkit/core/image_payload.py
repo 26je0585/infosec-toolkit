@@ -57,6 +57,15 @@ class ImagePayloadProcessor:
                         f"Image exceeds the {cls.MAX_IMAGE_PIXELS} pixel limit."
                     )
 
+                if image_format == "bmp":
+                    with image_path.open("rb") as raw_stream:
+                        bmp_header = raw_stream.read(54)
+                    bits_per_pixel = int.from_bytes(bmp_header[28:30], "little") if len(bmp_header) >= 30 else 0
+                    if bits_per_pixel != 24 or image.mode != "RGB":
+                        raise ValueError(
+                            "BMP payload embedding supports 24-bit RGB carriers only. "
+                            "Palette, grayscale and 32-bit BMP files are rejected to avoid changing their colour or alpha representation."
+                        )
                 if image_format == "png":
                     if int(getattr(image, "n_frames", 1)) > 1:
                         raise ValueError(
@@ -138,15 +147,16 @@ class ImagePayloadProcessor:
         byte_count: int,
         start_bit: int,
         key: bytes,
+        version: int,
     ) -> bytes:
         """Read encrypted bytes from reproducible keyed positions in batches."""
         available_channels = rgb_values.size - start_bit
         block_count = available_channels // 8
         if byte_count > block_count:
             raise ValueError("Carrier image is too small to contain the encrypted payload.")
-        indices = PayloadCrypto.permuted_indices(byte_count, block_count, key)
-        positions = start_bit + indices[:, None] * 8 + np.arange(8, dtype=np.int64)[None, :]
-        bits = (rgb_values[positions] & 1).astype(np.uint8).reshape(-1)
+        indices = PayloadCrypto.position_indices(byte_count, block_count, key, version)
+        channel_blocks = rgb_values[start_bit:start_bit + block_count * 8].reshape(block_count, 8)
+        bits = (channel_blocks[indices] & 1).astype(np.uint8).reshape(-1)
         return np.packbits(bits, bitorder="big").tobytes()
 
     @classmethod
@@ -288,11 +298,14 @@ class ImagePayloadProcessor:
                 )
 
                 grouped_bits = body_bits.reshape(-1, 8)
-                indices = PayloadCrypto.permuted_indices(
-                    len(encrypted_body), block_count, placement_key
+                indices = PayloadCrypto.position_indices(
+                    len(encrypted_body), block_count, placement_key,
+                    envelope_info["version"],
                 )
-                positions = prefix_bits.size + indices[:, None] * 8 + np.arange(8, dtype=np.int64)[None, :]
-                rgb_values[positions] = (rgb_values[positions] & 0xFE) | grouped_bits
+                channel_blocks = rgb_values[prefix_bits.size:prefix_bits.size + block_count * 8].reshape(block_count, 8)
+                selected_blocks = channel_blocks[indices]
+                selected_blocks = (selected_blocks & 0xFE) | grouped_bits
+                channel_blocks[indices] = selected_blocks
 
         pixels[:, :, :3] = rgb_values.reshape(
             pixels.shape[0],
@@ -474,6 +487,7 @@ class ImagePayloadProcessor:
                 body_size,
                 prefix_bits,
                 placement_key,
+                encrypted_info["version"],
             )
 
             package = prefix + encrypted_body

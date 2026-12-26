@@ -288,6 +288,22 @@ class ZipArchivePlugin(BasePlugin):
             "note": "Local headers are compared with central-directory records. ZIP64/data-descriptor variants can make some size fields unavailable in local headers.",
         }
 
+    @staticmethod
+    def _member_signatures(prefix: bytes) -> list[str]:
+        signatures = (
+            ("IFSPAYLD", b"IFSPAYLD"),
+            ("IFSPENC1", b"IFSPENC1"),
+            ("PDF", b"%PDF-"),
+            ("ZIP", b"PK\x03\x04"),
+            ("PNG", b"\x89PNG\r\n\x1a\n"),
+            ("JPEG", b"\xff\xd8\xff"),
+            ("ELF", b"\x7fELF"),
+            ("MZ", b"MZ"),
+            ("OLE_COMPOUND_FILE", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"),
+            ("RIFF", b"RIFF"),
+        )
+        return [label for label, signature in signatures if prefix.startswith(signature)]
+
     def analyze(self, carrier_path: Path) -> dict[str, Any]:
         carrier_path = Path(carrier_path)
         if not carrier_path.is_file():
@@ -308,6 +324,7 @@ class ZipArchivePlugin(BasePlugin):
                 duplicate_counts = Counter(names)
                 duplicates = sorted(name for name, count in duplicate_counts.items() if count > 1)
                 member_records: list[dict[str, Any]] = []
+                embedded_signature_findings: list[dict[str, Any]] = []
                 suspicious_members: list[dict[str, Any]] = []
                 unusual_timestamps: list[dict[str, Any]] = []
                 future_timestamps: list[dict[str, Any]] = []
@@ -326,6 +343,20 @@ class ZipArchivePlugin(BasePlugin):
                         "is_directory": item.is_dir(),
                         "name_findings": name_flags,
                     }
+                    if item.is_dir():
+                        record["signature_scan_status"] = "directory"
+                    elif item.flag_bits & 1:
+                        record["signature_scan_status"] = "skipped_encrypted"
+                    else:
+                        try:
+                            with archive.open(item, "r") as member_stream:
+                                signature_types = self._member_signatures(member_stream.read(64))
+                            record["signature_scan_status"] = "inspected"
+                            record["detected_header_types"] = signature_types
+                            if signature_types:
+                                embedded_signature_findings.append({"name": item.filename[:500], "types": signature_types})
+                        except (OSError, RuntimeError, zipfile.BadZipFile, NotImplementedError):
+                            record["signature_scan_status"] = "inspection_error"
                     member_records.append(record)
                     if name_flags:
                         suspicious_members.append({"name": item.filename[:500], "findings": name_flags})
@@ -373,6 +404,7 @@ class ZipArchivePlugin(BasePlugin):
                         "local_header_consistency": local_headers,
                         "trailing_bytes_after_eocd": trailing_bytes,
                         "nested_archive_findings": nested,
+                        "embedded_signature_findings": embedded_signature_findings,
                         "members": member_records,
                         **range_report,
                         "notes": [

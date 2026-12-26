@@ -348,6 +348,7 @@ class VideoFrameProcessor:
         encrypted_body = b""
         prefix_bits = package_bits
         position_key: bytes | None = None
+        position_version: int | None = None
         if placement_password is not None:
             if payload_path.name != PayloadCrypto.WRAPPED_FILENAME:
                 raise ValueError("Keyed video placement requires an encrypted toolkit payload.")
@@ -358,6 +359,7 @@ class VideoFrameProcessor:
             encrypted_body = package[prefix_size:]
             prefix_bits = np.unpackbits(np.frombuffer(prefix, dtype=np.uint8), bitorder="big")
             position_key = PayloadCrypto.derive_position_key(placement_password, envelope["salt"], envelope["version"])
+            position_version = envelope["version"]
 
         meta, frame_count = VideoTools.probe(carrier_path)
         width, height = meta["width"], meta["height"]
@@ -417,9 +419,15 @@ class VideoFrameProcessor:
                     if chunk_count > 0:
                         chunk = encrypted_body[body_cursor:body_cursor + chunk_count]
                         bits = np.unpackbits(np.frombuffer(chunk, dtype=np.uint8), bitorder="big").reshape(-1, 8)
-                        indices = PayloadCrypto.permuted_indices(chunk_count, block_count, cls._position_key(position_key, frame_index))
-                        positions = start + indices[:, None] * 8 + np.arange(8, dtype=np.int64)[None, :]
-                        flat[positions] = (flat[positions] & 0xFE) | bits
+                        indices = PayloadCrypto.position_indices(
+                            chunk_count, block_count,
+                            cls._position_key(position_key, frame_index),
+                            position_version,
+                        )
+                        channel_blocks = flat[start:start + block_count * 8].reshape(block_count, 8)
+                        selected_blocks = channel_blocks[indices]
+                        selected_blocks = (selected_blocks & 0xFE) | bits
+                        channel_blocks[indices] = selected_blocks
                         body_cursor += chunk_count
                 writer.send(frame.tobytes())
             if placement_password is None and sequential_cursor < package_bits.size:
@@ -527,9 +535,13 @@ class VideoFrameProcessor:
                 chunk_count = min(remaining_body, block_count)
                 if chunk_count <= 0:
                     continue
-                indices = PayloadCrypto.permuted_indices(chunk_count, block_count, cls._position_key(position_key, frame_index))
-                positions = start + indices[:, None] * 8 + np.arange(8, dtype=np.int64)[None, :]
-                bits = (flat[positions] & 1).astype(np.uint8).reshape(-1)
+                indices = PayloadCrypto.position_indices(
+                    chunk_count, block_count,
+                    cls._position_key(position_key, frame_index),
+                    envelope_info["version"],
+                )
+                channel_blocks = flat[start:start + block_count * 8].reshape(block_count, 8)
+                bits = (channel_blocks[indices] & 1).astype(np.uint8).reshape(-1)
                 chunk = np.packbits(bits, bitorder="big").tobytes()
                 body.extend(chunk)
                 remaining_body -= chunk_count

@@ -16,8 +16,8 @@ from ...core.plugin_interface import BasePlugin
 class AudioPlugin(BasePlugin):
     """Forensic analysis and payload processing for integer-PCM WAV files."""
 
-    # A 100k-frame cap keeps signal arrays and pairwise FFT comparisons bounded.
-    # File duration and metadata still describe the complete recording.
+    # Every frame is analysed in bounded windows. Keep this name as an alias
+    # for compatibility with existing callers that tune the window size.
     MAX_ANALYSIS_FRAMES = 100_000
     MAX_ANALYSIS_CHANNELS = 8
 
@@ -65,8 +65,14 @@ class AudioPlugin(BasePlugin):
         packed = np.packbits(bits, bitorder=bitorder).tobytes()
         import re
 
-        printable = [match.group(0)[:160].decode("ascii", "replace")
-                     for match in re.finditer(rb"[ -~]{8,}", packed)]
+        printable = []
+        for match in re.finditer(rb"[ -~]{16,}", packed):
+            candidate = match.group(0)[:160].decode("ascii", "replace")
+            alphanumeric_ratio = sum(character.isalnum() for character in candidate) / max(1, len(candidate))
+            if alphanumeric_ratio >= 0.55:
+                printable.append(candidate)
+            if len(printable) >= 20:
+                break
         signatures = {
             "IFSPAYLD": b"IFSPAYLD",
             "IFSPENC1": b"IFSPENC1",
@@ -441,6 +447,190 @@ class AudioPlugin(BasePlugin):
             image.save(stream, format="PNG")
         return output_path
 
+    @staticmethod
+    def _empty_scan_accumulator() -> dict[str, Any]:
+        return {"sample_bits_scanned": 0, "signature_matches": [], "printable_runs": [], "truncated_scan": False}
+
+    @staticmethod
+    def _append_scan_window(
+        accumulator: dict[str, Any],
+        scan: dict[str, Any],
+        window_start_sample: int,
+        carry_sample_count: int,
+        current_sample_count: int,
+    ) -> None:
+        base_packed_offset = max(0, window_start_sample - carry_sample_count) // 8
+        accumulator["sample_bits_scanned"] += current_sample_count
+        for item in scan.get("signature_matches", []):
+            if not isinstance(item, dict):
+                continue
+            value = dict(item)
+            local_offset = int(value.get("packed_byte_offset", 0))
+            value["packed_byte_offset"] = base_packed_offset + local_offset
+            value["window_start_sample"] = window_start_sample
+            if value not in accumulator["signature_matches"]:
+                accumulator["signature_matches"].append(value)
+        for text in scan.get("printable_runs", []):
+            if isinstance(text, str) and text not in accumulator["printable_runs"]:
+                accumulator["printable_runs"].append(text)
+        accumulator["truncated_scan"] = accumulator["truncated_scan"] or bool(scan.get("truncated_scan"))
+
+    @staticmethod
+    def _finalize_scan(accumulator: dict[str, Any], bitorder: str) -> dict[str, Any]:
+        return {
+            "sample_bits_scanned": accumulator["sample_bits_scanned"],
+            "packed_bytes_scanned": (accumulator["sample_bits_scanned"] + 7) // 8,
+            "printable_runs": accumulator["printable_runs"][:20],
+            "signature_matches": sorted(
+                accumulator["signature_matches"],
+                key=lambda item: (int(item.get("packed_byte_offset", 0)), str(item.get("signature", ""))),
+            )[:100],
+            "truncated_scan": accumulator["truncated_scan"],
+            "bit_order": bitorder,
+            "note": "The complete sample stream was scanned in bounded windows; matches are heuristic indicators and may occur naturally.",
+        }
+
+    @staticmethod
+    def _aggregate_channel_windows(
+        windows: list[tuple[int, dict[str, Any]]],
+        scan: dict[str, Any],
+        total_frames: int,
+        sample_rate_hz: int,
+        sample_width_bits: int,
+        boundary_zero_crossings: int,
+        boundary_lsb_transitions: int,
+    ) -> dict[str, Any]:
+        counts = [int(result["sample_count"]) for _, result in windows]
+        total = sum(counts)
+        def weighted(key: str) -> float | None:
+            valid = [
+                (float(result[key]), count)
+                for (_, result), count in zip(windows, counts)
+                if result.get(key) is not None
+            ]
+            if not valid:
+                return None
+            return sum(value * count for value, count in valid) / max(1, sum(count for _, count in valid))
+        minimum = min(int(result["minimum_sample_value"]) for _, result in windows)
+        maximum = max(int(result["maximum_sample_value"]) for _, result in windows)
+        zero_count = sum(int(result["exact_zero_sample_count"]) for _, result in windows)
+        full_scale = sum(int(result["samples_at_full_scale"]) for _, result in windows)
+        zero_crossings = sum(int(result["zero_crossings"]) for _, result in windows) + boundary_zero_crossings
+        lsb_parts = [result["lsb_analysis"] for _, result in windows]
+        lsb_ones = sum(int(part["one_bits"]) for part in lsb_parts)
+        lsb_transitions = sum(int(part["adjacent_transitions"]) for part in lsb_parts) + boundary_lsb_transitions
+        rms = float(np.sqrt(sum(float(result["rms_amplitude"]) ** 2 * count for (_, result), count in zip(windows, counts)) / max(1, total)))
+        peak = max(int(result["peak_amplitude"]) for _, result in windows)
+        maximum_possible = 1 << (sample_width_bits - 1)
+
+        # Merge bounded noise/phase records while retaining their true offsets.
+        noise_windows: list[dict[str, Any]] = []
+        phase_hits: list[dict[str, Any]] = []
+        autocorrelation_candidates: list[dict[str, Any]] = []
+        for start_frame, result in windows:
+            forensic = result.get("additional_forensics", {})
+            noise = forensic.get("windowed_noise_floor", {}) if isinstance(forensic, dict) else {}
+            for record in noise.get("windows", []) if isinstance(noise, dict) else []:
+                if isinstance(record, dict):
+                    adjusted = dict(record)
+                    adjusted["start_seconds"] = round(start_frame / sample_rate_hz + float(record.get("start_seconds", 0.0)), 4)
+                    noise_windows.append(adjusted)
+            phase = forensic.get("phase_discontinuities", {}) if isinstance(forensic, dict) else {}
+            for record in phase.get("possible_reversals", []) if isinstance(phase, dict) else []:
+                if isinstance(record, dict):
+                    adjusted = dict(record)
+                    adjusted["boundary_seconds"] = round(start_frame / sample_rate_hz + float(record.get("boundary_seconds", 0.0)), 5)
+                    phase_hits.append(adjusted)
+            autocorrelation = result.get("autocorrelation", {})
+            for candidate in autocorrelation.get("candidate_peaks", []) if isinstance(autocorrelation, dict) else []:
+                if isinstance(candidate, dict):
+                    adjusted = dict(candidate)
+                    adjusted["window_start_seconds"] = round(start_frame / sample_rate_hz + float(candidate.get("window_start_seconds", 0.0)), 4)
+                    autocorrelation_candidates.append(adjusted)
+
+        noise_windows.sort(key=lambda item: float(item.get("start_seconds", 0.0)))
+        phase_hits.sort(key=lambda item: float(item.get("boundary_seconds", 0.0)))
+        autocorrelation_candidates.sort(key=lambda item: float(item.get("normalized_peak", 0.0)), reverse=True)
+        noise_rms = [float(item.get("rms_amplitude", 0.0)) for item in noise_windows]
+        all_forensics = [result.get("additional_forensics", {}) for _, result in windows]
+        mean_absolute = sum(float(f.get("mean_absolute_amplitude", 0.0)) * count for f, count in zip(all_forensics, counts)) / max(1, total)
+        clipping_count = sum(int(f.get("clipping_sample_count", 0)) for f in all_forensics)
+        zero_run = max((int(f.get("longest_exact_zero_run_samples", 0)) for f in all_forensics), default=0)
+        flatness_values = [float(f.get("spectral_flatness", 0.0)) for f in all_forensics]
+        band_keys = ("below_250_hz", "250_to_2000_hz", "2000_hz_and_above")
+        band_energy = {
+            key: round(sum(float(r.get("frequency_band_energy_percent", {}).get(key, 0.0)) * count for (_, r), count in zip(windows, counts)) / max(1, total), 4)
+            for key in band_keys
+        }
+        if autocorrelation_candidates:
+            best = autocorrelation_candidates[0]
+            auto = {
+                "method": "windowed FFT-based normalized autocorrelation across the complete recording",
+                "possible_repetition_lag_ms": best.get("lag_ms"),
+                "normalized_peak": best.get("normalized_peak"),
+                "window_start_seconds": best.get("window_start_seconds"),
+                "window_count": sum(int(result.get("autocorrelation", {}).get("window_count", 0)) for _, result in windows),
+                "candidate_peaks": autocorrelation_candidates[:20],
+                "note": "Autocorrelation finds repeated structure, including echoes and musical periodicity. A peak is an indicator, not proof of an echo or hidden data.",
+            }
+        else:
+            auto = {"method": "windowed FFT-based normalized autocorrelation across the complete recording", "possible_repetition_lag_ms": None, "normalized_peak": None, "window_count": 0, "candidate_peaks": [], "note": "No stable autocorrelation candidate was found in the analysed windows."}
+
+        frequencies = [float(result["dominant_frequency_hz"]) for _, result in windows if result.get("dominant_frequency_hz") is not None]
+        return {
+            "sample_count": total_frames,
+            "minimum_sample_value": minimum,
+            "maximum_sample_value": maximum,
+            "mean_amplitude": round(weighted("mean_amplitude"), 5),
+            "rms_amplitude": round(rms, 5),
+            "peak_amplitude": peak,
+            "normalized_peak_amplitude": round(peak / maximum_possible, 7),
+            "exact_zero_sample_count": zero_count,
+            "exact_zero_sample_percentage": round(zero_count / max(1, total) * 100, 5),
+            "samples_at_full_scale": full_scale,
+            "zero_crossings": zero_crossings,
+            "zero_crossing_rate": round(zero_crossings / max(1, total - 1), 7),
+            "dominant_frequency_hz": round(float(np.median(frequencies)), 4) if frequencies else None,
+            "spectral_centroid_hz": round(weighted("spectral_centroid_hz"), 4) if weighted("spectral_centroid_hz") is not None else None,
+            "spectral_rolloff_85_percent_hz": round(weighted("spectral_rolloff_85_percent_hz"), 4) if weighted("spectral_rolloff_85_percent_hz") is not None else None,
+            "frequency_band_energy_percent": band_energy,
+            "spectral_flatness": round(sum(flatness_values) / max(1, len(flatness_values)), 8),
+            "lsb_analysis": {
+                "sample_count": total,
+                "zero_bits": total - lsb_ones,
+                "one_bits": lsb_ones,
+                "one_percentage": round(lsb_ones / max(1, total) * 100, 5),
+                "adjacent_transitions": lsb_transitions,
+                "transition_rate": round(lsb_transitions / max(1, total - 1), 7),
+                "interpretation": "LSB distribution is a screening measurement. Natural audio can also produce unusual values; it is not proof of steganography.",
+            },
+            "lsb_stream_scan": scan,
+            "additional_forensics": {
+                "mean_absolute_amplitude": round(mean_absolute, 3),
+                "crest_factor": round(max((float(f.get("crest_factor", 0.0)) for f in all_forensics), default=0.0), 6),
+                "clipping_sample_count": clipping_count,
+                "clipping_sample_percentage": round(clipping_count / max(1, total) * 100, 4),
+                "longest_exact_zero_run_samples": zero_run,
+                "longest_exact_zero_run_seconds": round(zero_run / sample_rate_hz, 6),
+                "spectral_flatness": round(sum(flatness_values) / max(1, len(flatness_values)), 8),
+                "windowed_noise_floor": {
+                    "window_duration_seconds": round(max(64, int(round(sample_rate_hz * 0.1))) / sample_rate_hz, 5),
+                    "window_count": len(noise_windows),
+                    "tenth_percentile_rms_estimate": round(float(np.percentile(noise_rms, 10)), 3) if noise_rms else 0.0,
+                    "windows": noise_windows[:500],
+                    "note": "A low-window RMS estimate is a relative noise-floor indicator, not a calibrated measurement.",
+                },
+                "phase_discontinuities": {
+                    "window_duration_seconds": round(max(128, int(round(sample_rate_hz * 0.25))) / sample_rate_hz, 5),
+                    "possible_reversals": phase_hits[:100],
+                    "note": "Strong negative correlation between adjacent windows may indicate a phase reversal; periodic material can create false positives.",
+                },
+                "frequency_band_energy_percent": band_energy,
+                "interpretation_note": "Measurements were aggregated from every bounded window in the recording; these are descriptive indicators, not proof of concealment or tampering.",
+            },
+            "autocorrelation": auto,
+        }
+
     def analyze(self, carrier_path: Path) -> dict[str, Any]:
         carrier_path = Path(carrier_path)
         if not carrier_path.exists():
@@ -449,6 +639,24 @@ class AudioPlugin(BasePlugin):
             raise ValueError("The supplied path is not a file.")
         if carrier_path.stat().st_size > AudioPayloadProcessor.MAX_WAV_SIZE_BYTES:
             raise ValueError("WAV file exceeds the 256 MB analysis safety limit.")
+
+        channel_windows: dict[int, list[tuple[int, dict[str, Any]]]] = {}
+        channel_scan_accumulators: dict[tuple[int, str], dict[str, Any]] = {}
+        interleaved_scan_accumulators = {
+            "msb_first": self._empty_scan_accumulator(),
+            "lsb_first": self._empty_scan_accumulator(),
+        }
+        channel_carries: dict[int, np.ndarray] = {}
+        interleaved_carries = {
+            "msb_first": np.empty(0, dtype=np.uint8),
+            "lsb_first": np.empty(0, dtype=np.uint8),
+        }
+        previous_last_samples: dict[int, int] = {}
+        previous_last_lsb: dict[int, int] = {}
+        boundary_zero_crossings: dict[int, int] = {}
+        boundary_lsb_transitions: dict[int, int] = {}
+        relationship_windows: list[dict[str, Any]] = []
+
         try:
             with wave.open(str(carrier_path), "rb") as audio_file:
                 channel_count = audio_file.getnchannels()
@@ -459,48 +667,139 @@ class AudioPlugin(BasePlugin):
                 compression_name = audio_file.getcompname()
                 if channel_count > self.MAX_ANALYSIS_CHANNELS:
                     raise ValueError(f"WAV analysis supports up to {self.MAX_ANALYSIS_CHANNELS} channels.")
-                analyzed_frame_count = min(frame_count, self.MAX_ANALYSIS_FRAMES)
-                raw_audio = audio_file.readframes(analyzed_frame_count)
+                if compression_type != "NONE":
+                    raise ValueError("Only uncompressed PCM WAV files are supported currently.")
+                if channel_count <= 0:
+                    raise ValueError("The WAV file has an invalid channel count.")
+                if sample_width_bytes not in (1, 2, 3, 4):
+                    raise ValueError("The WAV file has an unsupported sample width.")
+                if sample_rate_hz <= 0:
+                    raise ValueError("The WAV file has an invalid sample rate.")
+                if frame_count <= 0:
+                    raise ValueError("The WAV file contains no audio frames.")
+
+                sample_width_bits = sample_width_bytes * 8
+                window_frames = max(256, int(self.MAX_ANALYSIS_FRAMES))
+                frame_start = 0
+                while frame_start < frame_count:
+                    current_frames = min(window_frames, frame_count - frame_start)
+                    raw_audio = audio_file.readframes(current_frames)
+                    expected_bytes = current_frames * channel_count * sample_width_bytes
+                    if len(raw_audio) != expected_bytes:
+                        raise ValueError("The WAV audio sample data is incomplete.")
+                    samples = self._decode_pcm_samples(raw_audio, sample_width_bytes)
+                    if samples.size != current_frames * channel_count:
+                        raise ValueError("The WAV sample count does not match the analysed frame count.")
+                    samples_by_frame = samples.reshape(current_frames, channel_count)
+                    raw_bytes_by_frame = np.frombuffer(raw_audio, dtype=np.uint8).reshape(current_frames, channel_count, sample_width_bytes)
+
+                    for channel_index in range(channel_count):
+                        channel_samples = samples_by_frame[:, channel_index]
+                        low_bytes = raw_bytes_by_frame[:, channel_index, 0]
+                        report = self._analyze_channel(
+                            channel_samples, low_bytes, sample_rate_hz, sample_width_bits
+                        )
+                        channel_windows.setdefault(channel_index, []).append((frame_start, report))
+
+                        if (channel_index, "big") not in channel_scan_accumulators:
+                            channel_scan_accumulators[(channel_index, "big")] = self._empty_scan_accumulator()
+                            channel_scan_accumulators[(channel_index, "little")] = self._empty_scan_accumulator()
+                            channel_carries[channel_index] = np.empty(0, dtype=np.uint8)
+                        carry = channel_carries[channel_index]
+                        combined = np.concatenate((carry, low_bytes)) if carry.size else low_bytes
+                        carry_count = int(carry.size)
+                        for bitorder, key in (("big", "big"), ("little", "little")):
+                            window_scan = self._lsb_stream_scan(combined, bitorder)
+                            self._append_scan_window(
+                                channel_scan_accumulators[(channel_index, key)],
+                                window_scan,
+                                frame_start,
+                                carry_count,
+                                int(low_bytes.size),
+                            )
+                        channel_carries[channel_index] = combined[-56:].copy()
+
+                        if channel_index in previous_last_samples:
+                            boundary_zero_crossings[channel_index] = boundary_zero_crossings.get(channel_index, 0) + int(
+                                np.signbit(previous_last_samples[channel_index]) != np.signbit(int(channel_samples[0]))
+                            )
+                            boundary_lsb_transitions[channel_index] = boundary_lsb_transitions.get(channel_index, 0) + int(
+                                previous_last_lsb[channel_index] != (int(low_bytes[0]) & 1)
+                            )
+                        previous_last_samples[channel_index] = int(channel_samples[-1])
+                        previous_last_lsb[channel_index] = int(low_bytes[-1]) & 1
+
+                    interleaved_low_bytes = raw_bytes_by_frame[:, :, 0].reshape(-1)
+                    for bitorder, label in (("big", "msb_first"), ("little", "lsb_first")):
+                        carry = interleaved_carries[label]
+                        combined = np.concatenate((carry, interleaved_low_bytes)) if carry.size else interleaved_low_bytes
+                        scan = self._lsb_stream_scan(combined, bitorder)
+                        self._append_scan_window(
+                            interleaved_scan_accumulators[label],
+                            scan,
+                            frame_start * channel_count,
+                            int(carry.size),
+                            int(interleaved_low_bytes.size),
+                        )
+                        interleaved_carries[label] = combined[-56:].copy()
+
+                    if channel_count > 1:
+                        relationship_windows.append(self._channel_relationships(samples_by_frame, sample_rate_hz))
+                    frame_start += current_frames
         except (wave.Error, EOFError, OSError) as error:
             raise ValueError("The file is not a valid readable WAV audio file.") from error
 
-        if compression_type != "NONE":
-            raise ValueError("Only uncompressed PCM WAV files are supported currently.")
-        if channel_count <= 0:
-            raise ValueError("The WAV file has an invalid channel count.")
-        if sample_width_bytes not in (1, 2, 3, 4):
-            raise ValueError("The WAV file has an unsupported sample width.")
-        if sample_rate_hz <= 0:
-            raise ValueError("The WAV file has an invalid sample rate.")
-        if frame_count <= 0:
-            raise ValueError("The WAV file contains no audio frames.")
-
-        sample_width_bits = sample_width_bytes * 8
         duration = frame_count / sample_rate_hz
-        expected_bytes = analyzed_frame_count * channel_count * sample_width_bytes
         total_audio_bytes = frame_count * channel_count * sample_width_bytes
-        if len(raw_audio) != expected_bytes:
-            raise ValueError("The WAV audio sample data is incomplete.")
-        samples = self._decode_pcm_samples(raw_audio, sample_width_bytes)
-        if samples.size != analyzed_frame_count * channel_count:
-            raise ValueError("The WAV sample count does not match the analysed frame count.")
-        samples_by_frame = samples.reshape(analyzed_frame_count, channel_count)
-        raw_bytes_by_frame = np.frombuffer(raw_audio, dtype=np.uint8).reshape(analyzed_frame_count, channel_count, sample_width_bytes)
-
         channel_results: dict[str, dict[str, Any]] = {}
-        for index in range(channel_count):
-            channel_results[f"channel_{index + 1}"] = self._analyze_channel(
-                samples_by_frame[:, index],
-                raw_bytes_by_frame[:, index, 0],
+        for channel_index, windows in channel_windows.items():
+            big_scan = self._finalize_scan(channel_scan_accumulators[(channel_index, "big")], "big")
+            # Preserve the original per-channel field (big-endian bit packing) while
+            # also exposing the alternate packing order in a clearly named field.
+            little_scan = self._finalize_scan(channel_scan_accumulators[(channel_index, "little")], "little")
+            channel_result = self._aggregate_channel_windows(
+                windows,
+                big_scan,
+                frame_count,
                 sample_rate_hz,
                 sample_width_bits,
+                boundary_zero_crossings.get(channel_index, 0),
+                boundary_lsb_transitions.get(channel_index, 0),
             )
+            channel_result["lsb_stream_scan_alternate_bit_order"] = little_scan
+            channel_results[f"channel_{channel_index + 1}"] = channel_result
+
+        interleaved_scans = {
+            "msb_first": self._finalize_scan(interleaved_scan_accumulators["msb_first"], "big"),
+            "lsb_first": self._finalize_scan(interleaved_scan_accumulators["lsb_first"], "little"),
+        }
+        relationships: dict[str, Any] = {"available": False, "note": "Channel comparison requires stereo or multichannel audio."}
+        if relationship_windows:
+            pair_accumulator: dict[tuple[int, int], list[dict[str, Any]]] = {}
+            for window_result in relationship_windows:
+                for pair in window_result.get("pairs", []):
+                    pair_key = (int(pair["channel_a"]), int(pair["channel_b"]))
+                    pair_accumulator.setdefault(pair_key, []).append(pair)
+            merged_pairs = []
+            for (left, right), records in pair_accumulator.items():
+                correlations = [float(item["correlation"]) for item in records if item.get("correlation") is not None]
+                delays = [int(item["estimated_relative_delay_samples"]) for item in records if item.get("estimated_relative_delay_samples") is not None]
+                peaks = [float(item["normalized_cross_correlation_peak"]) for item in records if item.get("normalized_cross_correlation_peak") is not None]
+                correlation = float(np.mean(correlations)) if correlations else None
+                delay = int(np.median(delays)) if delays else None
+                merged_pairs.append({
+                    "channel_a": left,
+                    "channel_b": right,
+                    "correlation": round(correlation, 7) if correlation is not None else None,
+                    "estimated_relative_delay_samples": delay,
+                    "normalized_cross_correlation_peak": round(float(np.mean(peaks)), 7) if peaks else None,
+                    "estimated_relative_delay_ms": round(delay / sample_rate_hz * 1000, 5) if delay is not None else None,
+                    "relationship": "strongly similar" if correlation is not None and correlation > 0.8 else "strongly opposite" if correlation is not None and correlation < -0.8 else "weak or moderate correlation" if correlation is not None else "constant channel; correlation unavailable",
+                    "windows_compared": len(records),
+                })
+            relationships = {"available": True, "pairs": merged_pairs, "analysis_windows": len(relationship_windows), "note": "Channel relationships were assessed in each bounded window across the complete recording."}
 
         warnings: list[str] = []
-        if analyzed_frame_count < frame_count:
-            warnings.append(
-                f"Signal analysis sampled the first {analyzed_frame_count:,} of {frame_count:,} frames to bound memory use. File metadata and duration cover the complete recording."
-            )
         if sample_rate_hz < 8000:
             warnings.append("Sample rate is below 8 kHz; high-frequency content cannot be represented.")
         if sample_rate_hz > 192000:
@@ -524,22 +823,21 @@ class AudioPlugin(BasePlugin):
                 "compression_name": compression_name,
                 "estimated_bit_rate_bps": sample_rate_hz * channel_count * sample_width_bits,
                 "audio_data_bytes": total_audio_bytes,
-                "analysis_audio_bytes": expected_bytes,
+                "analysis_audio_bytes": total_audio_bytes,
                 "sample_rate_assessment": "common rate" if 8000 <= sample_rate_hz <= 192000 else "unusual rate; review warning",
             },
             "signal_analysis": {
-                "sample_count_per_channel": analyzed_frame_count,
-                "analysis_truncated": analyzed_frame_count < frame_count,
-                "analysis_frame_limit": self.MAX_ANALYSIS_FRAMES,
-                "interleaved_stream_scan": {
-                    "msb_first": self._lsb_stream_scan(raw_bytes_by_frame[:, :, 0].reshape(-1), "big"),
-                    "lsb_first": self._lsb_stream_scan(raw_bytes_by_frame[:, :, 0].reshape(-1), "little"),
-                },
+                "sample_count_per_channel": frame_count,
+                "analysis_truncated": False,
+                "analysis_frame_limit": window_frames,
+                "analysis_window_frames": window_frames,
+                "analysis_window_count": (frame_count + window_frames - 1) // window_frames,
+                "interleaved_stream_scan": interleaved_scans,
                 "channels": channel_results,
-                "channel_relationships": self._channel_relationships(samples_by_frame, sample_rate_hz),
+                "channel_relationships": relationships,
                 "warnings": warnings,
                 "interpretation_note": "Frequency, phase relationship, autocorrelation and LSB statistics are descriptive indicators. They do not independently prove hidden data, editing or tampering.",
-                "resource_note": "Signal measurements use a bounded sample to keep memory use predictable. Duration and file metadata describe the complete WAV.",
+                "resource_note": "The complete recording was analysed in bounded windows to keep memory use predictable.",
             },
         }
 

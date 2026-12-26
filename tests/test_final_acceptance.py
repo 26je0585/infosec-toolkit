@@ -235,6 +235,11 @@ def test_unified_cli_prompts_for_password_and_recovers_image_payload(tmp_path, m
 
     password_values = iter(["cli-test-password", "cli-test-password", "cli-test-password"])
     monkeypatch.setattr(cli, "getpass", lambda _prompt: next(password_values))
+    class InteractiveStdin:
+        @staticmethod
+        def isatty() -> bool:
+            return True
+    monkeypatch.setattr(cli.sys, "stdin", InteractiveStdin())
 
     cli.main([
         "embed", str(carrier), str(payload),

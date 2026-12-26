@@ -44,3 +44,26 @@ def test_archive_plugin_embeds_and_extracts_payload(tmp_path):
     with zipfile.ZipFile(output) as archive:
         assert "readme.txt" in archive.namelist()
         assert ZipArchivePlugin and "_infosec/InfosecToolkitPayload.ifspayld" in archive.namelist()
+
+
+def test_archive_scans_embedded_member_signatures_without_extracting(tmp_path):
+    from infosec_toolkit.core.reporting import build_compact_summary
+
+    path = tmp_path / "signatures.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("payload.bin", b"IFSPAYLD" + b"\x00" * 32)
+        archive.writestr("tools/review.exe", b"MZ" + b"\x00" * 32)
+
+    analysis = ZipArchivePlugin().analyze(path)
+    findings = analysis["archive"]["embedded_signature_findings"]
+    assert any("IFSPAYLD" in item["types"] for item in findings)
+    assert any("MZ" in item["types"] for item in findings)
+    report = build_compact_summary(analysis)
+    assert any(
+        severity == "REVIEW" and "toolkit payload markers" in message
+        for severity, message in report["review_points"]
+    )
+    assert any(
+        severity == "REVIEW" and "executable-file signatures" in message
+        for severity, message in report["review_points"]
+    )

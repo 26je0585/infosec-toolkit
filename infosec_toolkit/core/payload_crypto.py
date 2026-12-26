@@ -8,6 +8,7 @@ import struct
 from functools import lru_cache
 
 from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -22,7 +23,8 @@ class PayloadCrypto:
     """Encrypt payload packages using Argon2id and AES-256-GCM."""
 
     MAGIC = b"IFSPENC1"
-    VERSION = 2
+    VERSION = 3
+    PREVIOUS_VERSION = 2
     LEGACY_VERSION = 1
 
     # magic, version, ciphertext length, Argon2 memory, iterations,
@@ -85,7 +87,7 @@ class PayloadCrypto:
 
     @staticmethod
     def derive_subkey(master_key: bytes, purpose: bytes) -> bytes:
-        """Derive a purpose-specific key without reusing the Argon2id master key."""
+        """Derive a version-2 purpose-specific key (kept for old carriers)."""
         if len(master_key) != 32:
             raise ValueError("Master key must contain 32 bytes.")
         return HKDF(
@@ -95,14 +97,28 @@ class PayloadCrypto:
             info=b"INFosec-Toolkit-v2/" + purpose,
         ).derive(master_key)
 
+    @staticmethod
+    def derive_v3_subkey(master_key: bytes, purpose: bytes) -> bytes:
+        """Derive a version-3 key with a separate domain and purpose label."""
+        if len(master_key) != 32:
+            raise ValueError("Master key must contain 32 bytes.")
+        return HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=None,
+            info=b"Infosec-Toolkit-v3/" + purpose,
+        ).derive(master_key)
+
     @classmethod
     def derive_position_key(cls, password: str, salt: bytes, version: int) -> bytes:
         master_key = cls.derive_key(password, salt)
         if version == cls.LEGACY_VERSION:
             # Version 1 carriers used the Argon2id result directly.
             return master_key
-        if version == cls.VERSION:
+        if version == cls.PREVIOUS_VERSION:
             return cls.derive_subkey(master_key, b"image-position")
+        if version == cls.VERSION:
+            return cls.derive_v3_subkey(master_key, b"aes-ctr-position-generator")
         raise ValueError(f"Unsupported encryption version: {version}.")
 
     @classmethod
@@ -110,8 +126,10 @@ class PayloadCrypto:
         master_key = cls.derive_key(password, salt)
         if version == cls.LEGACY_VERSION:
             return master_key
-        if version == cls.VERSION:
+        if version == cls.PREVIOUS_VERSION:
             return cls.derive_subkey(master_key, b"aes-256-gcm")
+        if version == cls.VERSION:
+            return cls.derive_v3_subkey(master_key, b"aes-256-gcm")
         raise ValueError(f"Unsupported encryption version: {version}.")
 
     @classmethod
@@ -178,7 +196,7 @@ class PayloadCrypto:
         if magic != cls.MAGIC:
             raise ValueError("Encrypted payload identifier is invalid.")
 
-        if version not in {cls.LEGACY_VERSION, cls.VERSION}:
+        if version not in {cls.LEGACY_VERSION, cls.PREVIOUS_VERSION, cls.VERSION}:
             raise ValueError(
                 f"Unsupported encryption version: {version}."
             )
@@ -280,6 +298,88 @@ class PayloadCrypto:
             raise ValueError(
                 "Password is incorrect or encrypted payload was modified."
             ) from None
+
+    class _AESCTRStream:
+        """Deterministic AES-CTR random stream with unbiased bounded draws."""
+
+        def __init__(self, key: bytes) -> None:
+            if len(key) != 32:
+                raise ValueError("CSPRNG key must contain 32 bytes.")
+            self._encryptor = Cipher(
+                algorithms.AES(key),
+                modes.CTR(b"\x00" * 16),
+            ).encryptor()
+            self._buffer = bytearray()
+
+        def _read(self, size: int) -> bytes:
+            while len(self._buffer) < size:
+                request_size = max(4096, size - len(self._buffer))
+                self._buffer.extend(self._encryptor.update(b"\x00" * request_size))
+            result = bytes(self._buffer[:size])
+            del self._buffer[:size]
+            return result
+
+        def randbelow(self, upper_bound: int) -> int:
+            """Return a uniform integer in [0, upper_bound) by rejection sampling."""
+            if upper_bound <= 0:
+                raise ValueError("Random upper bound must be positive.")
+            bit_count = upper_bound.bit_length()
+            byte_count = (bit_count + 7) // 8
+            mask = (1 << bit_count) - 1
+            while True:
+                candidate = int.from_bytes(self._read(byte_count), "big") & mask
+                if candidate < upper_bound:
+                    return candidate
+
+    @classmethod
+    def csprng_permuted_indices(
+        cls,
+        item_count: int,
+        domain_size: int,
+        key: bytes,
+    ):
+        """Select unique positions using an AES-CTR CSPRNG and partial Fisher-Yates.
+
+        A deterministic key stream is required so extraction can regenerate the
+        exact same positions. Rejection sampling avoids modulo bias, and the
+        partial Fisher-Yates shuffle guarantees that no payload byte reuses a
+        channel block. The returned prefix is a pseudorandom sample without
+        replacement from the channel-position domain.
+        """
+        import numpy as np
+
+        if item_count < 0 or domain_size <= 0 or item_count > domain_size:
+            raise ValueError("CSPRNG permutation item and domain sizes are invalid.")
+        if len(key) != 32:
+            raise ValueError("CSPRNG position key must contain 32 bytes.")
+        if item_count == 0:
+            return np.empty(0, dtype=np.int64)
+
+        dtype = np.uint32 if domain_size <= np.iinfo(np.uint32).max else np.uint64
+        positions = np.arange(domain_size, dtype=dtype)
+        stream = cls._AESCTRStream(key)
+        for index in range(item_count):
+            selected = index + stream.randbelow(domain_size - index)
+            if selected != index:
+                current_value = positions[index]
+                positions[index] = positions[selected]
+                positions[selected] = current_value
+        return positions[:item_count]
+
+    @classmethod
+    def position_indices(
+        cls,
+        item_count: int,
+        domain_size: int,
+        key: bytes,
+        version: int,
+    ):
+        """Regenerate positions using the correct versioned algorithm."""
+        if version == cls.VERSION:
+            return cls.csprng_permuted_indices(item_count, domain_size, key)
+        if version in {cls.LEGACY_VERSION, cls.PREVIOUS_VERSION}:
+            return cls.permuted_indices(item_count, domain_size, key)
+        raise ValueError(f"Unsupported encrypted placement version: {version}.")
 
     @staticmethod
     @lru_cache(maxsize=8)

@@ -141,3 +141,12 @@ def test_interactive_menu_exits_cleanly_when_input_ends(monkeypatch, capsys):
     monkeypatch.setattr("builtins.input", input_with_eof)
     assert _interactive_menu() == 0
     assert "Goodbye." in capsys.readouterr().out
+
+
+def test_menu_includes_video_verification_and_detailed_mode(monkeypatch, capsys):
+    from infosec_toolkit.cli import _print_interactive_menu
+
+    _print_interactive_menu()
+    output = capsys.readouterr().out
+    assert "Verify video re-encoding" in output
+    assert "Exit" in output

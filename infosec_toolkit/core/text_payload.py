@@ -121,6 +121,32 @@ class TextPayloadProcessor:
 
         if carrier_path.stat().st_size > cls.MAX_TEXT_CARRIER_SIZE:
             raise ValueError("TXT carrier exceeds the 64 MB safety limit.")
+
+        # Preflight the final UTF representation before reading or expanding the
+        # payload into millions of Python characters. Each encoded package byte
+        # becomes eight zero-width code points. A 30 MB encrypted wrapper would
+        # otherwise allocate several gigabytes before the old post-build limit.
+        payload_size = payload_path.stat().st_size
+        encoded_name = PayloadCodec._validate_filename(payload_path.name)
+        PayloadCodec.validate_package_payload_size(payload_path.name, payload_size)
+        if payload_path.name != PayloadCodec.ENCRYPTED_WRAPPER_FILENAME and payload_size > cls.MAX_TEXT_PAYLOAD_SIZE:
+            raise ValueError(
+                f"TXT embedding supports payloads up to {cls.MAX_TEXT_PAYLOAD_SIZE} bytes."
+            )
+        package_size = PayloadCodec.HEADER.size + len(encoded_name) + payload_size
+        with carrier_path.open("rb") as source_stream:
+            initial_bytes = source_stream.read(2)
+        bytes_per_zero_width_character = 2 if initial_bytes in {b"\xff\xfe", b"\xfe\xff"} else 3
+        marker_characters = len(cls.START) + len(cls.END)
+        projected_size = carrier_path.stat().st_size + (
+            marker_characters + package_size * 8
+        ) * bytes_per_zero_width_character
+        if projected_size > cls.MAX_TEXT_CARRIER_SIZE:
+            raise ValueError(
+                "The encoded TXT carrier would exceed the 64 MB extraction limit. "
+                "The payload is too large for a zero-width text carrier."
+            )
+
         original_text, encoding = cls._decode_carrier(
             carrier_path.read_bytes()
         )

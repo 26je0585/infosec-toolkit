@@ -75,21 +75,27 @@ def _scan_findings(scan: Any) -> tuple[int, int, int]:
 
 
 def _nested_scan_findings(scan: Any) -> tuple[int, int, int]:
-    """Aggregate direct and channel/order scan results without dumping raw data."""
-    if not isinstance(scan, dict):
-        return 0, 0, 0
+    """Aggregate scan leaves at every nesting level without losing order views.
+
+    The scan schema intentionally nests channel/order names (for example
+    ``interleaved_orders -> RGB -> msb_first``).  Recurse into each dictionary
+    itself, not only its values: the latter skips the actual scan-result node
+    and silently discards its marker/signature lists.
+    """
     totals = [0, 0, 0]
 
     def collect(value: Any) -> None:
-        if not isinstance(value, dict):
-            return
-        direct = _scan_findings(value)
-        for index, count in enumerate(direct):
-            totals[index] += count
-        for key, child in value.items():
-            if key in {"channels", "interleaved_orders", "higher_bit_plane_scans", "msb_first", "lsb_first"} and isinstance(child, dict):
-                for nested in child.values():
-                    collect(nested)
+        if isinstance(value, dict):
+            direct = _scan_findings(value)
+            for index, count in enumerate(direct):
+                totals[index] += count
+            for child in value.values():
+                if isinstance(child, (dict, list, tuple)):
+                    collect(child)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                if isinstance(child, (dict, list, tuple)):
+                    collect(child)
 
     collect(scan)
     return tuple(totals)
@@ -98,14 +104,81 @@ def _nested_scan_findings(scan: Any) -> tuple[int, int, int]:
 def _review_points(data: dict[str, Any]) -> list[tuple[str, str]]:
     """Build concise, human-actionable review points from structured findings."""
     points: list[tuple[str, str]] = []
+    # A plugin can contribute user-visible findings without modifying this
+    # central formatter. Accept either (severity, message) pairs or objects.
+    plugin_findings = data.get("review_points", [])
+    if isinstance(plugin_findings, list):
+        for finding in plugin_findings[:20]:
+            if isinstance(finding, dict):
+                severity = str(finding.get("severity", "REVIEW")).upper()
+                message = finding.get("message")
+            elif isinstance(finding, (tuple, list)) and len(finding) >= 2:
+                severity, message = str(finding[0]).upper(), finding[1]
+            else:
+                continue
+            if severity in {"REVIEW", "INFO", "OK"} and isinstance(message, str) and message.strip():
+                points.append((severity, sanitize_terminal_text(message)))
+
     fmt = str(data.get("format", "")).lower()
     is_video = data.get("media_type") == "video" or fmt in {"mp4", "mov", "mkv", "webm", "avi", "video"}
+
+    # The CLI appends generic header/container analysis after the format plugin
+    # runs.  Surface those findings in the same report as plugin-specific data.
+    header = data.get("header_analysis", {})
+    if isinstance(header, dict):
+        appended = header.get("appended_data", {})
+        if isinstance(appended, dict):
+            if appended.get("detected") is True:
+                appended_bytes = appended.get("appended_bytes")
+                suffix = f" ({_format_size(appended_bytes)})" if isinstance(appended_bytes, (int, float)) else ""
+                method = appended.get("method")
+                detail = f" after {method}" if isinstance(method, str) and method else ""
+                points.append(("REVIEW", f"Appended data detected{suffix}{detail}. Inspect the trailing content."))
+            elif appended.get("checked") is False:
+                points.append(("INFO", "Appended-data check was not performed: " + str(appended.get("note", "no supported end-marker check is available."))))
+            elif appended.get("detected") is None and appended.get("checked") is True:
+                points.append(("INFO", "Appended-data check was inconclusive: " + str(appended.get("note", "the end marker could not be confirmed."))))
+
+        size_check = header.get("container_size_check", {})
+        if isinstance(size_check, dict) and size_check.get("status") in {"extra_bytes_after_declared_container", "declared_size_exceeds_actual_file"}:
+            points.append(("REVIEW", "Container size fields do not agree with the actual file length."))
+
+        signature_scan = header.get("embedded_signature_scan", {})
+        matches = signature_scan.get("matches", []) if isinstance(signature_scan, dict) else []
+        if isinstance(matches, list) and matches:
+            labels = sorted({str(item.get("signature", "unknown signature")) for item in matches if isinstance(item, dict)})
+            preview = ", ".join(labels[:3])
+            remainder = f" and {len(labels) - 3} more type(s)" if len(labels) > 3 else ""
+            points.append(("REVIEW", f"Found {len(matches):,} embedded file-signature indicator(s): {preview}{remainder}."))
+        if isinstance(signature_scan, dict) and signature_scan.get("performed") is False:
+            points.append(("INFO", str(signature_scan.get("note", "Embedded-signature scan was not performed."))))
+
+    structure = data.get("structure_analysis", {})
+    if isinstance(structure, dict):
+        structure_warnings = structure.get("warnings", [])
+        for warning in structure_warnings[:4] if isinstance(structure_warnings, list) else []:
+            points.append(("REVIEW", str(warning)))
+        if structure.get("appended_data_detected") is True and not (
+            isinstance(header, dict)
+            and isinstance(header.get("appended_data"), dict)
+            and header["appended_data"].get("detected") is True
+        ):
+            trailing = structure.get("trailing_bytes_after_iend", structure.get("trailing_bytes_after_eoi"))
+            suffix = f" ({_format_size(trailing)})" if isinstance(trailing, (int, float)) else ""
+            points.append(("REVIEW", f"Appended data detected in the image container{suffix}."))
+
+    metadata = data.get("external_metadata", {})
+    if isinstance(metadata, dict):
+        if metadata.get("available") is False:
+            points.append(("INFO", "ExifTool metadata inspection was not run because ExifTool is not installed."))
+        elif metadata.get("status") not in {None, "completed"}:
+            points.append(("INFO", "ExifTool metadata inspection did not complete: " + str(metadata.get("message", metadata.get("status")))))
 
     for note in data.get("notes", []) if isinstance(data.get("notes"), list) else []:
         if isinstance(note, str) and any(token in note.lower() for token in ("error", "could not", "skipped", "limited", "not available")):
             points.append(("INFO", note))
 
-    if fmt in {"png", "bmp", "jpeg", "jpg"}:
+    if fmt in {"png", "bmp", "jpeg", "jpg", "gif", "tiff", "webp"}:
         structure = data.get("structure_analysis", {})
         for warning in structure.get("warnings", []) if isinstance(structure, dict) else []:
             points.append(("REVIEW", str(warning)))
@@ -118,10 +191,27 @@ def _review_points(data: dict[str, Any]) -> list[tuple[str, str]]:
         if string_count:
             points.append(("REVIEW", f"Found {string_count} printable text sequence(s) in image LSB streams."))
         capacity = data.get("payload_capacity", {})
-        if isinstance(capacity, dict) and capacity.get("maximum_payload_bytes_for_example_filename") is not None:
-            points.append(("INFO", f"Estimated image payload capacity: {_format_size(capacity['maximum_payload_bytes_for_example_filename'])} for the example filename."))
+        if isinstance(capacity, dict):
+            maximum_capacity = capacity.get("maximum_payload_bytes_for_example_filename")
+            if maximum_capacity is not None:
+                points.append(("INFO", f"Estimated image payload capacity: {_format_size(maximum_capacity)} for the example filename."))
+            elif capacity.get("can_fit_empty_payload_package") is False:
+                points.append(("INFO", "Image is too small for the payload header and filename; no usable payload capacity."))
         if data.get("has_transparency"):
             points.append(("INFO", "Transparency channel detected; alpha-plane inspection is available as an optional export."))
+        channels = data.get("channels", {})
+        if isinstance(channels, dict):
+            statistical_candidates = []
+            for channel_name, metrics in channels.items():
+                chi = metrics.get("lsb_pair_chi_square", {}) if isinstance(metrics, dict) else {}
+                if isinstance(chi, dict) and int(chi.get("sample_count", 0) or 0) >= 10_000 and float(chi.get("p_value") or 0.0) >= 0.99:
+                    statistical_candidates.append(f"{channel_name} (p={float(chi['p_value']):.3f})")
+            if statistical_candidates:
+                points.append(("INFO", "LSB pair chi-square shows possible even/odd equalisation in " + ", ".join(statistical_candidates[:3]) + "; review as a statistical lead, not proof."))
+        if isinstance(channels, dict):
+            nonstandard = [name for name, metrics in channels.items() if isinstance(metrics, dict) and metrics.get("lsb_analysis", {}).get("one_percentage") is not None]
+            if nonstandard:
+                points.append(("INFO", f"Per-channel pixel statistics and bit-plane metrics are available for {', '.join(nonstandard)}."))
 
     elif fmt == "wav":
         signal = data.get("signal_analysis", {})
@@ -145,6 +235,21 @@ def _review_points(data: dict[str, Any]) -> list[tuple[str, str]]:
         if isinstance(relationships, dict):
             for warning in relationships.get("warnings", []):
                 points.append(("INFO", str(warning)))
+        if isinstance(signal, dict):
+            forensic_counts = {"noise-floor windows": 0, "phase/reversal candidates": 0, "echo/repetition candidates": 0}
+            channels = signal.get("channels", {})
+            if isinstance(channels, dict):
+                for channel in channels.values():
+                    forensic = channel.get("additional_forensics", {}) if isinstance(channel, dict) else {}
+                    noise = forensic.get("windowed_noise_floor", {}) if isinstance(forensic, dict) else {}
+                    phase = forensic.get("phase_discontinuities", {}) if isinstance(forensic, dict) else {}
+                    auto = forensic.get("autocorrelation", {}) if isinstance(forensic, dict) else {}
+                    forensic_counts["noise-floor windows"] += len(noise.get("windows", [])) if isinstance(noise, dict) else 0
+                    forensic_counts["phase/reversal candidates"] += len(phase.get("possible_reversals", [])) if isinstance(phase, dict) else 0
+                    forensic_counts["echo/repetition candidates"] += len(auto.get("candidate_peaks", [])) if isinstance(auto, dict) else 0
+            available_counts = [f"{label}: {count}" for label, count in forensic_counts.items() if count]
+            if available_counts:
+                points.append(("INFO", "Windowed signal indicators — " + "; ".join(available_counts) + "."))
         if signal.get("analysis_truncated") if isinstance(signal, dict) else False:
             points.append(("INFO", "Signal analysis used a bounded sample; complete file metadata is still reported."))
 
@@ -173,6 +278,9 @@ def _review_points(data: dict[str, Any]) -> list[tuple[str, str]]:
                 ("confusable_lookalike_count", "confusable lookalike character(s)"),
                 ("mixed_script_token_count", "mixed-script token(s)"),
                 ("nonstandard_control_character_count", "nonstandard control character(s)"),
+                ("unusual_whitespace_count", "unusual whitespace character(s)"),
+                ("trailing_whitespace_line_count", "line(s) with trailing spaces or tabs"),
+                ("repeated_ascii_space_extra_count", "extra repeated spaces"),
             ):
                 value = int(analysis.get(key, 0) or 0)
                 if value:
@@ -195,6 +303,63 @@ def _review_points(data: dict[str, Any]) -> list[tuple[str, str]]:
                     part_hits.append(str(part_name))
         if part_hits:
             points.append(("REVIEW", "Unicode indicators appear in: " + ", ".join(part_hits[:5]) + "."))
+        if isinstance(document, dict):
+            structural_indicators = []
+            for key, label in (
+                ("tracked_deleted_text_character_count", "tracked deleted text character(s)"),
+                ("tracked_inserted_text_character_count", "tracked inserted text character(s)"),
+                ("comment_count", "comment(s)"),
+                ("form_field_count", "PDF form field(s)"),
+                ("external_relationship_count", "external relationship(s)"),
+                ("file_attachment_annotation_count", "file-attachment annotation(s)"),
+            ):
+                count = int(document.get(key, 0) or 0)
+                if count:
+                    structural_indicators.append(f"{count:,} {label}")
+            font_summary = document.get("pdf_font_summary", {})
+            unembedded_fonts = font_summary.get("unembedded_font_names", []) if isinstance(font_summary, dict) else []
+            if unembedded_fonts:
+                structural_indicators.append(f"{len(unembedded_fonts):,} unembedded PDF font resource(s)")
+            if structural_indicators:
+                points.append(("INFO", "Document structure: " + "; ".join(structural_indicators[:5]) + "."))
+            suspicious_members = document.get("suspicious_zip_member_names", [])
+            if suspicious_members:
+                points.append(("REVIEW", f"Found {len(suspicious_members):,} suspicious DOCX package member name(s)."))
+            if document.get("zip_integrity_error_member"):
+                points.append(("REVIEW", "A DOCX package member failed ZIP integrity validation."))
+            attachment_names = document.get("attachment_names", [])
+            if isinstance(attachment_names, list) and attachment_names:
+                toolkit_attachments = [name for name in attachment_names if "infosectoolkitpayload" in str(name).casefold() or str(name).casefold().endswith(".ifspayld")]
+                if toolkit_attachments:
+                    points.append(("REVIEW", f"Found {len(toolkit_attachments)} Infosec Toolkit payload attachment(s) in the document."))
+                else:
+                    points.append(("INFO", f"Document contains {len(attachment_names)} embedded attachment name(s); inspect the attachment details."))
+            attachment_details = document.get("attachment_details", [])
+            if isinstance(attachment_details, list):
+                detected_attachment_types = {
+                    str(file_type)
+                    for attachment in attachment_details if isinstance(attachment, dict)
+                    for item in attachment.get("items", []) if isinstance(item, dict)
+                    for file_type in item.get("detected_header_types", [])
+                }
+                if detected_attachment_types.intersection({"IFSPAYLD", "IFSPENC1"}):
+                    points.append(("REVIEW", "Found an Infosec Toolkit payload marker inside a PDF attachment."))
+                executable_types = detected_attachment_types.intersection({"ELF", "PE", "MZ"})
+                if executable_types:
+                    points.append(("REVIEW", "A PDF attachment begins with a recognized executable-file signature; inspect it separately."))
+            embedded_objects = document.get("embedded_object_names", [])
+            if isinstance(embedded_objects, list) and embedded_objects:
+                points.append(("REVIEW", f"Found {len(embedded_objects)} embedded Office object(s); inspect their contents separately."))
+            unreferenced = document.get("unreferenced_package_members", [])
+            if isinstance(unreferenced, list) and unreferenced:
+                toolkit_members = [name for name in unreferenced if "infosec" in str(name).casefold() or str(name).casefold().endswith(".ifspayld")]
+                if toolkit_members:
+                    points.append(("REVIEW", f"Found {len(toolkit_members)} unreferenced toolkit payload member(s) in the document package."))
+                elif len(unreferenced) > 0:
+                    points.append(("INFO", f"Found {len(unreferenced)} unreferenced DOCX package member(s)."))
+            annotation_attachments = document.get("file_attachment_annotation_names", [])
+            if isinstance(annotation_attachments, list) and annotation_attachments:
+                points.append(("REVIEW", f"Found {len(annotation_attachments)} PDF file-attachment annotation(s)."))
         if document.get("analysis_limited") if isinstance(document, dict) else False:
             points.append(("INFO", "Analysis was limited by configured safety bounds."))
 
@@ -204,6 +369,16 @@ def _review_points(data: dict[str, Any]) -> list[tuple[str, str]]:
             local_consistency = archive.get("local_header_consistency", {})
             if isinstance(local_consistency, dict) and local_consistency.get("status") == "failed":
                 points.append(("REVIEW", f"Found {int(local_consistency.get('mismatch_count', 0)):,} local-header/central-directory inconsistency indicator(s)."))
+            signature_findings = archive.get("embedded_signature_findings", [])
+            if isinstance(signature_findings, list) and signature_findings:
+                toolkit = [item for item in signature_findings if isinstance(item, dict) and set(item.get("types", [])).intersection({"IFSPAYLD", "IFSPENC1"})]
+                executables = [item for item in signature_findings if isinstance(item, dict) and set(item.get("types", [])).intersection({"ELF", "MZ"})]
+                if toolkit:
+                    points.append(("REVIEW", f"Found toolkit payload markers in {len(toolkit):,} archive member(s)."))
+                if executables:
+                    points.append(("REVIEW", f"Found executable-file signatures in {len(executables):,} archive member(s)."))
+                if not toolkit and not executables:
+                    points.append(("INFO", f"Inspected the first bytes of {len(signature_findings):,} archive member(s) and found embedded file signatures."))
             if archive.get("crc_integrity_check") == "failed":
                 points.append(("REVIEW", "At least one archive member failed its CRC integrity check."))
             elif archive.get("crc_integrity_check") == "partial":
@@ -236,15 +411,83 @@ def _review_points(data: dict[str, Any]) -> list[tuple[str, str]]:
     return result
 
 
+def _coverage_summary(data: dict[str, Any], review_points: list[tuple[str, str]]) -> dict[str, Any]:
+    """Describe which major checks ran and which optional checks did not."""
+    fmt = str(data.get("format", "unknown")).lower()
+    is_video = data.get("media_type") == "video" or fmt in {"mp4", "mov", "mkv", "webm", "avi", "video"}
+    checks: list[str] = ["format identification"]
+    not_run: list[str] = []
+    if fmt in {"png", "bmp", "jpeg", "jpg", "gif", "tiff", "webp"}:
+        checks.extend(["metadata", "pixel/channel statistics", "bit planes and LSB streams", "image structure"])
+    elif fmt == "wav":
+        checks.extend(["PCM validation", "whole-file windowed signal analysis", "LSB streams", "spectral/phase/noise indicators", "RIFF structure"])
+    elif fmt in {"txt", "pdf", "docx"}:
+        checks.extend(["document metadata and structure", "text/Unicode indicators"])
+        document = data.get("document", {})
+        if isinstance(document, dict):
+            if fmt in {"pdf", "docx"}:
+                checks.append("attachments and embedded objects")
+            if document.get("analysis_limited"):
+                not_run.append("some document checks (configured safety bound reached)")
+    elif fmt == "zip":
+        checks.extend(["archive structure", "member names and timestamps", "CRC and nested archive checks"])
+    elif is_video:
+        checks.extend(["container and frame analysis", "sampled frame LSB inspection"])
+        video = data.get("video", {})
+        if isinstance(video, dict) and video.get("audio_stream_present"):
+            checks.append("video audio-stream checks")
+        elif isinstance(video, dict):
+            not_run.append("video audio-stream analysis (no audio stream reported)")
+    else:
+        checks.append("registered plugin analysis")
+
+    if isinstance(data.get("header_analysis"), dict):
+        checks.extend(["header validation", "appended-data check", "embedded-signature scan"])
+    else:
+        not_run.append("generic header/appended-data/signature checks (not included in this analysis object)")
+
+    metadata = data.get("external_metadata")
+    if isinstance(metadata, dict) and metadata.get("available") is False:
+        not_run.append("ExifTool (not installed)")
+    elif isinstance(metadata, dict) and metadata.get("status") not in {None, "completed"}:
+        not_run.append("ExifTool (" + str(metadata.get("status")) + ")")
+    elif metadata is None:
+        not_run.append("ExifTool (not requested or not included)")
+    else:
+        checks.append("ExifTool metadata")
+
+    review_count = sum(1 for severity, _ in review_points if severity == "REVIEW")
+    if review_count:
+        assessment = f"REVIEW: {review_count} indicator(s) need human inspection"
+    elif any(severity == "INFO" for severity, _ in review_points):
+        assessment = "INFO: No review-level indicators; see notes and coverage limits"
+    else:
+        assessment = "OK: No notable indicators returned by the enabled checks"
+    return {
+        "assessment": assessment,
+        "checks_run": list(dict.fromkeys(checks)),
+        "not_run": list(dict.fromkeys(not_run)),
+    }
+
+
 def build_compact_summary(data: dict[str, Any]) -> dict[str, Any]:
     raw_format = str(data.get("format", "unknown")).lower()
     fmt = raw_format.upper()
     is_video = data.get("media_type") == "video" or raw_format in {"mp4", "mov", "mkv", "webm", "avi", "video"}
     summary: list[tuple[str, str]] = []
+    plugin_summary = data.get("report_summary", [])
+    if isinstance(plugin_summary, dict):
+        plugin_summary = list(plugin_summary.items())
+    if isinstance(plugin_summary, list):
+        for item in plugin_summary[:8]:
+            if isinstance(item, (tuple, list)) and len(item) >= 2:
+                key, value = item[0], item[1]
+                if isinstance(key, str) and key.strip():
+                    summary.append((sanitize_terminal_text(key[:48]), _scalar(value)))
     size = _format_size(data.get("file_size_bytes"))
     summary.extend([("Format", fmt), ("File size", size)])
 
-    if fmt in {"PNG", "BMP", "JPEG", "JPG"}:
+    if fmt in {"PNG", "BMP", "JPEG", "JPG", "GIF", "TIFF", "WEBP"}:
         width, height = data.get("width"), data.get("height")
         if width and height:
             summary.append(("Dimensions", f"{int(width):,} × {int(height):,} px"))
@@ -254,10 +497,35 @@ def build_compact_summary(data: dict[str, Any]) -> dict[str, Any]:
         summary.append(("Frames", _scalar(data.get("frame_count", 1))))
         capacity = data.get("payload_capacity")
         if isinstance(capacity, dict):
-            summary.append(("Payload capacity", _format_size(capacity.get("maximum_payload_bytes_for_example_filename", capacity.get("available_bytes")))))
+            maximum_capacity = capacity.get("maximum_payload_bytes_for_example_filename")
+            if maximum_capacity is not None:
+                summary.append(("Payload capacity", _format_size(maximum_capacity)))
+            elif capacity.get("can_fit_empty_payload_package") is False:
+                summary.append(("Payload capacity", "Too small for package header"))
+            else:
+                summary.append(("Payload capacity", _format_size(capacity.get("available_bytes"))))
         colors = data.get("color_analysis", {})
         if isinstance(colors, dict) and colors.get("unique_rgb_color_count") is not None:
             summary.append(("Unique colours", _scalar(colors.get("unique_rgb_color_count"))))
+        image_metadata = data.get("metadata", {})
+        if isinstance(image_metadata, dict):
+            info_fields = image_metadata.get("info_fields", {})
+            exif_fields = image_metadata.get("exif", {})
+            metadata_names = []
+            if isinstance(info_fields, dict):
+                metadata_names.extend(str(name) for name in info_fields)
+            if isinstance(exif_fields, dict):
+                metadata_names.extend(str(name) for name in exif_fields)
+            if metadata_names or image_metadata.get("icc_profile", {}).get("present"):
+                summary.append(("Metadata", ", ".join(metadata_names[:5]) or "ICC profile present"))
+        channels = data.get("channels", {})
+        if isinstance(channels, dict) and channels:
+            channel_summary = []
+            for channel_name, metrics in channels.items():
+                if isinstance(metrics, dict) and metrics.get("mean") is not None:
+                    channel_summary.append(f"{channel_name}: mean {_scalar(metrics.get('mean'))}, range {_scalar(metrics.get('minimum'))}–{_scalar(metrics.get('maximum'))}")
+            if channel_summary:
+                summary.append(("Channel statistics", "; ".join(channel_summary[:4])))
 
     elif fmt == "WAV":
         audio = data.get("audio", {})
@@ -274,7 +542,7 @@ def build_compact_summary(data: dict[str, Any]) -> dict[str, Any]:
         if freq_values:
             summary.append(("Dominant frequency", f"{min(freq_values):,.1f}–{max(freq_values):,.1f} Hz" if len(freq_values) > 1 else f"{freq_values[0]:,.1f} Hz"))
         if isinstance(signal, dict):
-            summary.append(("Analysis sample", "Bounded sample" if signal.get("analysis_truncated") else "Complete"))
+            summary.append(("Analysis coverage", "Sampled/truncated" if signal.get("analysis_truncated") else "Full file (windowed)"))
             channel_values = [value for value in channels.values() if isinstance(value, dict)] if isinstance(channels, dict) else []
             if channel_values:
                 peak = max((float(value.get("normalized_peak_amplitude") or 0) for value in channel_values), default=0.0)
@@ -308,6 +576,11 @@ def build_compact_summary(data: dict[str, Any]) -> dict[str, Any]:
             analysis = doc.get("text_analysis", {})
             if isinstance(analysis, dict):
                 summary.append(("Text characters", _scalar(analysis.get("character_count"))))
+            metadata_fields = doc.get("metadata", {})
+            if isinstance(metadata_fields, dict) and metadata_fields:
+                short_metadata = [f"{str(key)}={_scalar(value)[:80]}" for key, value in list(metadata_fields.items())[:3] if value not in (None, "")]
+                if short_metadata:
+                    summary.append(("Document metadata", "; ".join(short_metadata)))
 
     elif fmt == "ZIP":
         archive = data.get("archive", {})
@@ -317,6 +590,26 @@ def build_compact_summary(data: dict[str, Any]) -> dict[str, Any]:
                 ("Expanded size", _format_size(archive.get("total_uncompressed_bytes"))),
                 ("CRC check", _scalar(archive.get("crc_integrity_check"))),
             ])
+
+    metadata = data.get("external_metadata", {})
+    if isinstance(metadata, dict):
+        if metadata.get("status") == "completed":
+            metadata_values = metadata.get("metadata", {})
+            if isinstance(metadata_values, dict):
+                summary.append(("ExifTool metadata", f"{len(metadata_values):,} field(s) inspected"))
+        elif metadata.get("available") is False:
+            summary.append(("ExifTool metadata", "Not installed"))
+        else:
+            summary.append(("ExifTool metadata", _scalar(metadata.get("status", "Not available"))))
+
+    header = data.get("header_analysis", {})
+    if isinstance(header, dict):
+        appended = header.get("appended_data", {})
+        if isinstance(appended, dict) and appended.get("checked") is True:
+            summary.append(("Appended-data check", "Detected" if appended.get("detected") is True else "Not detected" if appended.get("detected") is False else "Inconclusive"))
+        signature_scan = header.get("embedded_signature_scan", {})
+        if isinstance(signature_scan, dict) and signature_scan.get("performed") is True:
+            summary.append(("Embedded signatures", _scalar(signature_scan.get("match_count", len(signature_scan.get("matches", []))))))
 
     detail_notes: list[str] = []
     channels = data.get("channels", {})
@@ -330,11 +623,16 @@ def build_compact_summary(data: dict[str, Any]) -> dict[str, Any]:
         if isinstance(video, dict) and video.get("analysis_limits"):
             detail_notes.append("Frame-level samples and stream measurements are bounded; see JSON for technical detail.")
 
+    review_points = _review_points(data)
+    coverage = _coverage_summary(data, review_points)
     return {
         "file_name": sanitize_terminal_text(data.get("file_name", "Unknown file")),
         "format": fmt,
         "summary": summary,
-        "review_points": _review_points(data),
+        "assessment": coverage["assessment"],
+        "checks_run": coverage["checks_run"],
+        "not_run": coverage["not_run"],
+        "review_points": review_points,
         "notes": (
             [sanitize_terminal_text(v) for v in data.get("analysis_notes", []) if isinstance(v, str)][:3]
             + detail_notes
@@ -351,6 +649,13 @@ def render_report(data: dict[str, Any], title: str = "FORENSIC ANALYSIS REPORT")
     label_width = max((len(k) for k, _ in summary["summary"]), default=12)
     for key, value in summary["summary"]:
         lines.append(f"{key:<{label_width}}  {value}")
+    lines.extend([
+        "",
+        f"OVERALL ASSESSMENT  {summary['assessment']}",
+        "CHECKS RUN          " + ", ".join(summary["checks_run"]),
+    ])
+    if summary["not_run"]:
+        lines.append("NOT RUN             " + ", ".join(summary["not_run"]))
     lines.extend(["", "REVIEW POINTS", "--------------"])
     for severity, message in summary["review_points"]:
         lines.append(f"[{severity}] {message}")
@@ -377,6 +682,10 @@ def print_compact_report(data: dict[str, Any], title: str = "FORENSIC ANALYSIS")
         table.add_column("Value", overflow="fold")
         for key, value in summary["summary"]:
             table.add_row(key, value)
+        table.add_row("Overall assessment", summary["assessment"])
+        table.add_row("Checks run", ", ".join(summary["checks_run"]))
+        if summary["not_run"]:
+            table.add_row("Not run", ", ".join(summary["not_run"]))
 
         review = Table(box=box.SIMPLE, show_header=True, expand=True, pad_edge=False)
         review.add_column("Level", width=9, no_wrap=True)
@@ -388,7 +697,8 @@ def print_compact_report(data: dict[str, Any], title: str = "FORENSIC ANALYSIS")
 
         console.print(Panel(Text(summary["file_name"], style="bold white"), title=f"[bold cyan]{title}[/bold cyan]", subtitle=f"[dim]{summary['format']}[/dim]", border_style="cyan", expand=False))
         console.print(table)
-        console.print(Panel(review, title="[bold]Review points[/bold]", border_style="yellow" if any(level == "REVIEW" for level, _ in summary["review_points"]) else "green", expand=True))
+        assessment_border = "yellow" if any(level == "REVIEW" for level, _ in summary["review_points"]) else "green"
+        console.print(Panel(review, title="[bold]Review points[/bold]", border_style=assessment_border, expand=True))
         console.print("[dim]Indicators guide human review; they are not proof of concealment or tampering.[/dim]")
     except ImportError:
         print(render_report(data, title=title))

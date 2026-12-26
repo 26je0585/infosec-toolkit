@@ -8,7 +8,7 @@ This guide uses the shipped sample carriers and payload. Run commands from the r
 python -m infosec_toolkit
 ```
 
-Choose `4` to show the distinct analysis formats and payload carriers, then `5` to exit.
+Choose `4` to show the distinct analysis formats and payload carriers. Choose `5` for video re-encoding verification or `6` to exit. The analysis flow also asks whether to print the detailed technical report.
 
 ## 2. Analyse a photo with a compact report
 
@@ -31,7 +31,7 @@ python -m infosec_toolkit analyze samples/carriers/sample.png --lsb-views output
 python -m infosec_toolkit analyze samples/carriers/sample.wav --no-exiftool --spectrogram outputs/sample-spectrum.png
 ```
 
-The report shows complete recording metadata and indicates whether the signal analysis used a bounded sample.
+The report shows complete recording metadata and confirms that signal analysis ran across the complete recording in bounded windows; the window size and count are displayed.
 
 ## 4. Analyse a document or ZIP archive
 

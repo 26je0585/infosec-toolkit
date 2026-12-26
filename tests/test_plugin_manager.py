@@ -103,3 +103,36 @@ def test_payload_formats_include_six_original_carriers_zip_and_video():
     assert {"bmp", "docx", "pdf", "png", "txt", "wav", "zip"}.issubset(formats)
     assert {"mp4", "mov", "mkv", "webm", "avi"}.issubset(formats)
     assert "jpeg" not in formats
+
+
+def test_installed_entry_point_plugin_is_discovered_without_core_changes(monkeypatch):
+    from pathlib import Path
+    from infosec_toolkit.core.plugin_interface import BasePlugin
+    import infosec_toolkit.core.plugin_manager as plugin_manager_module
+
+    class ExternalJsonPlugin(BasePlugin):
+        @property
+        def name(self): return "External JSON"
+        @property
+        def supported_formats(self): return ("external-json",)
+        def detect_format(self, path): return "external-json" if path.read_text(encoding="utf-8").startswith("EXTERNAL:") else None
+        def analyze(self, path): return {"format": "external-json"}
+        def embed(self, carrier_path, payload_path, output_path, password=None): return Path(output_path)
+        def extract(self, carrier_path, output_dir, password=None): return Path(output_dir)
+
+    class FakeEntryPoint:
+        name = "external-json"
+        def load(self): return ExternalJsonPlugin
+
+    monkeypatch.setattr(plugin_manager_module, "entry_points", lambda **_kwargs: [FakeEntryPoint()])
+    manager = PluginManager()
+    manager.discover_plugins()
+
+    sample = Path(__file__).parent / "sample_external_plugin.tmp"
+    sample.write_text("EXTERNAL:{'ok': true}", encoding="utf-8")
+    try:
+        plugin, detected = manager.detect_file(sample)
+        assert plugin.name == "External JSON"
+        assert detected == "external-json"
+    finally:
+        sample.unlink(missing_ok=True)

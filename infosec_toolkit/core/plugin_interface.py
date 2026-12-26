@@ -43,7 +43,13 @@ class BasePlugin(ABC):
 
     @abstractmethod
     def analyze(self, carrier_path: Path) -> dict[str, Any]:
-        """Return format-specific forensic findings."""
+        """Return format-specific forensic findings.
+
+        Optional report fields let third-party plugins extend the default UI:
+        ``report_summary`` is a mapping or list of (label, value) pairs;
+        ``review_points`` is a list of (REVIEW|INFO|OK, message) pairs or
+        dictionaries with ``severity`` and ``message`` keys.
+        """
 
     @abstractmethod
     def embed(

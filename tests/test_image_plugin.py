@@ -122,3 +122,36 @@ def test_image_lsb_stream_scanner_finds_planted_printable_marker():
     result = ImagePlugin._lsb_stream_scan(image)
     assert result["candidate_count"] > 0
     assert any(item["type"] == "PDF" for item in result["channels"]["R"]["embedded_signatures"])
+
+
+@pytest.mark.parametrize("image_format, suffix", [("GIF", ".gif"), ("TIFF", ".tif"), ("WEBP", ".webp")])
+def test_analysis_only_image_formats_are_detected_by_content(tmp_path, image_format, suffix):
+    path = tmp_path / ("renamed" + suffix)
+    Image.new("RGB", (20, 12), (40, 80, 120)).save(path, format=image_format)
+
+    plugin = ImagePlugin()
+    assert plugin.detect_format(path) == image_format.lower()
+    result = plugin.analyze(path)
+
+    assert result["format"] == image_format.lower()
+    assert result["width"] == 20
+    assert result["height"] == 12
+    # WebP is lossy by default; the decoded channel average may differ slightly.
+    assert abs(result["channels"]["R"]["mean"] - 40) <= 5
+    assert result["payload_capacity"] is None
+    assert set(plugin.payload_formats) == {"png", "bmp"}
+    assert any("read-only" in note for note in result["analysis_notes"])
+
+
+def test_animated_gif_reports_frame_count_and_first_frame_scope(tmp_path):
+    first = Image.new("RGB", (16, 16), "red")
+    second = Image.new("RGB", (16, 16), "blue")
+    path = tmp_path / "animated.gif"
+    first.save(path, format="GIF", save_all=True, append_images=[second], duration=100, loop=0)
+
+    result = ImagePlugin().analyze(path)
+
+    assert result["frame_count"] == 2
+    assert result["structure_analysis"]["frame_count"] == 2
+    assert any("first frame only" in warning for warning in result["structure_analysis"]["warnings"])
+    assert any("first frame only" in note for note in result["analysis_notes"])

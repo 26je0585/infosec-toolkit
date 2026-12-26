@@ -25,9 +25,9 @@ MAX_DOCX_EXPANDED_SIZE = 100 * 1024 * 1024
 MAX_DOCX_ENTRIES = 10_000
 MAX_PDF_PAGES = 2_000
 MAX_PDF_TEXT_CHARACTERS = 1_500_000
-MAX_PDF_ATTACHMENT_SIZE = 16 * 1024 * 1024
-MAX_PDF_ATTACHMENT_TOTAL = 64 * 1024 * 1024
-MAX_PDF_ATTACHMENT_COMPRESSED_SIZE = 32 * 1024 * 1024
+MAX_PDF_ATTACHMENT_SIZE = 128 * 1024 * 1024
+MAX_PDF_ATTACHMENT_TOTAL = 160 * 1024 * 1024
+MAX_PDF_ATTACHMENT_COMPRESSED_SIZE = 128 * 1024 * 1024
 
 WORD_NS = (
     "{http://schemas.openxmlformats.org/"
@@ -405,7 +405,7 @@ class DocumentPlugin(BasePlugin):
                     if value is not None:
                         total_attachment_bytes += len(value)
                         signatures = []
-                        for label, signature in (("PDF", b"%PDF-"), ("ZIP", b"PK\x03\x04"), ("PNG", b"\x89PNG\r\n\x1a\n"), ("JPEG", b"\xff\xd8\xff"), ("ELF", b"\x7fELF")):
+                        for label, signature in (("IFSPAYLD", b"IFSPAYLD"), ("IFSPENC1", b"IFSPENC1"), ("PDF", b"%PDF-"), ("ZIP", b"PK\x03\x04"), ("PNG", b"\x89PNG\r\n\x1a\n"), ("JPEG", b"\xff\xd8\xff"), ("ELF", b"\x7fELF"), ("MZ", b"MZ")):
                             if value.startswith(signature):
                                 signatures.append(label)
                         details.update({
