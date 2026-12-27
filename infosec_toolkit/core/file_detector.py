@@ -383,7 +383,10 @@ class FileDetector:
         # leading text segment before rejecting the format.
         appended_zip = FileDetector.find_appended_zip_bounds(file_path)
         if appended_zip is None or appended_zip[0] <= 0:
-            return False
+            # A ZIP followed by so much other data that its end record is not
+            # near the end of the file: judge the text before the ZIP header.
+            start = sample.find(b"PK\x03\x04")
+            return start > 0 and acceptable_text(sample[:start])
         try:
             with file_path.open("rb") as file:
                 sample = file.read(min(8192, appended_zip[0]))

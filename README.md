@@ -8,7 +8,7 @@ A Python command-line application for content-based media identification, forens
 
 ### Content-based identification and plugins
 
-- Identifies files from signatures and structural checks instead of trusting file extensions alone. Image analysis includes PNG, BMP, JPEG, GIF, TIFF and WebP; GIF/TIFF/WebP are read-only and use first-frame pixel/LSB metrics for multi-frame files.
+- Identifies files from signatures and structural checks instead of trusting file extensions alone. Image analysis includes PNG, BMP, JPEG, GIF, TIFF and WebP; GIF/TIFF/WebP are read-only and analyse frames within a frame/pixel budget, with LSB metrics for multi-frame files.
 - Dynamically discovers plugins below `infosec_toolkit/plugins/` through a common interface (`supported_formats`, `detect_format`, `analyze`, `embed`, `extract`).
 - Routes payload operations through plugins; no per-format dispatch table is required in the payload processor.
 - Separates analysis formats from payload-capable carrier formats. JPEG is analysis-only. ZIP and supported video formats provide analysis and payload operations.
@@ -21,9 +21,9 @@ A Python command-line application for content-based media identification, forens
 | PNG | Dimensions, colour mode, transparency, metadata, pixel/channel statistics, histograms, entropy, RGB bit planes, interleaved/bit-order LSB scans, chi-square LSB pair screening, PNG chunks/CRCs and appended data | Embed and extract |
 | BMP | Dimensions, DIB/file-header fields, row stride, pixel offset, colour/channel statistics, bit planes, LSB scans and trailing data | Embed and extract |
 | JPEG | Marker and segment structure, EXIF/metadata, bounded LSB/signature indicators and data after EOI | Analysis only |
-| GIF | Decoded pixel/channel statistics, transparency, metadata and frame count; first-frame LSB screening | Analysis only |
-| TIFF | Decoded pixel/channel statistics, EXIF/metadata and page/frame count; first-frame LSB screening | Analysis only |
-| WebP | Decoded pixel/channel statistics, metadata, frame count and RIFF declared-size check; first-frame LSB screening | Analysis only |
+| GIF | Pixel/channel statistics, transparency, metadata, block-structure and trailing-data checks; per-frame LSB screening within budget | Analysis only |
+| TIFF | Pixel/channel statistics, EXIF/metadata, directory/data-offset and trailing-data checks; per-page LSB screening within budget | Analysis only |
+| WebP | Pixel/channel statistics, metadata, RIFF declared-size check; per-frame LSB screening within budget | Analysis only |
 | WAV | RIFF chunks, LIST/INFO and Broadcast-WAV metadata, PCM properties, amplitude/RMS/peak/clipping, FFT, spectral centroid/rolloff, band energy, spectrogram, echo/repetition, phase/noise indicators, per-channel and interleaved LSB scans | Embed and extract |
 | TXT/MD/CSV/JSON | Encoding, character/word/line counts, zero-width characters, bidi controls, homoglyph/confusable characters, mixed scripts, unusual whitespace, ESC and other control characters | Embed and extract using zero-width Unicode markers |
 | PDF | Metadata, pages, text statistics, white/invisible/tiny/off-page text indicators, annotations/comments, forms, attachments, bounded attachment inspection, JavaScript/open-action and revision indicators | Embed and extract using a file attachment |
@@ -41,7 +41,7 @@ A Python command-line application for content-based media identification, forens
 
 - WAV analysis processes the complete recording in bounded windows (100,000 frames per window by default, up to eight channels). This keeps memory use predictable without stopping after the first few seconds; the report records the window size and count.
 - `--spectrogram path.png` exports a WAV spectrogram through the audio plugin.
-- Video analysis samples frames at evenly spaced positions and checks video/audio/container indicators under configured file, frame, pixel and audio limits.
+- Video analysis counts LSBs and scans for markers in every frame within the budget (20,000 frames and 2,000,000,000 pixels by default; marker scan reads the first 1,000,000 channel values of each frame). Colour statistics are shown for 12 evenly spaced frames. Audio is decoded up to 600 seconds. Skipped portions are reported. Budgets can be changed with `INFOSEC_MAX_VIDEO_FRAMES`, `INFOSEC_MAX_VIDEO_PIXELS`, `INFOSEC_MAX_VIDEO_AUDIO_SECONDS`, `INFOSEC_MAX_IMAGE_FRAMES` and `INFOSEC_MAX_IMAGE_FRAME_PIXELS`.
 - `--video-frames DIR` exports up to 12 evenly spaced PNG frame previews for human browsing.
 - Lossless video embedding writes `.mkv` using FFV1; `verify-video` compares recovery before and after a supplied re-encode. LSB data is normally fragile under lossy video compression.
 
@@ -206,7 +206,9 @@ infosec-toolkit/
     ├── architecture.md
     ├── algorithms.md
     ├── demonstration.md
-    └── validation.md
+    ├── validation.md
+    ├── audit-remediation.md
+    └── dependency-security.md
 ```
 
 ## Safety and known limits
@@ -216,8 +218,9 @@ infosec-toolkit/
 - PDF text inspection is not OCR. Image-only pages can have no extractable text.
 - Encrypted PDF content is not decrypted by analysis. Attachment inspection is size-bounded and unsupported compressed streams are reported rather than expanded without limit.
 - ZIP and DOCX are inspected without extracting untrusted members to arbitrary file paths. Nested archive recursion has depth and byte budgets.
-- Video analysis samples frames and at most a bounded audio segment. Video payloads use lossless FFV1 output; lossy re-encoding may destroy them.
-- WAV analysis streams the complete recording in bounded windows. Video analysis still samples frames and a bounded audio segment; its coverage limits are reported.
+- Video analysis is bounded by frame, pixel and audio budgets. Video payloads use lossless FFV1 output; lossy re-encoding may destroy them.
+- WAV analysis streams the complete recording in bounded windows. LSB, echo and noise findings are heuristic indicators, not proof. Echo detection skips strongly tonal windows and lags below about 1 ms.
+- Images over 8 MiB inside containers, documents over 50 MB and encrypted content are not analysed. PDF text inspection is not OCR. Encrypted PNG/BMP payloads are recognised by their locator but not decrypted.
 - ExifTool is optional. Install it separately and put `exiftool` on `PATH` to enable the live external metadata check.
 - Microsoft Word itself is not bundled. DOCX output is checked with standard package readers; perform one final open/save check in Word on the target Windows environment before submission.
 - Third-party plugins can be installed using the `infosec_toolkit.plugins` Python entry-point group. Plugin modules are imported and executed as code; install only plugins from trusted publishers.

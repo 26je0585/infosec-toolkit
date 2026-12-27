@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
+import shutil
+import tempfile
+import itertools
 import re
 from itertools import chain
 import subprocess
@@ -11,7 +15,8 @@ from typing import Any, Iterator
 import numpy as np
 from PIL import Image
 
-from ...core.audio_forensics import AudioForensicsAnalyzer
+from ...core.audio_forensics import AudioForensicsAnalyzer, noisy_segments
+from ...core.media_containers import budget, matroska_structure
 from ...core.payload_codec import PayloadCodec
 from ...core.payload_crypto import PayloadCrypto, PasswordRequiredError
 from ...core.payload_workflow import embed_with_processor, extract_with_processor
@@ -26,8 +31,9 @@ class VideoTools:
     MAX_FRAMES = 300_000
     MAX_ANALYSIS_FRAMES = 20_000
     MAX_PIXELS_PER_FRAME = 16_000_000
-    MAX_AUDIO_SECONDS = 30
-    MAX_AUDIO_BYTES = 2 * 1024 * 1024
+    MAX_ANALYSIS_PIXELS = 2_000_000_000
+    MAX_AUDIO_SECONDS = 600
+    AUDIO_WINDOW_SECONDS = 30
     MAX_VIDEO_PAYLOAD_SIZE = 16 * 1024 * 1024
     MAX_FRAME_SAMPLES = 12
 
@@ -136,7 +142,9 @@ class VideoTools:
                 return {"container": "ISO base media (MP4/MOV)", "top_level_box_count": len(boxes), "top_level_boxes": boxes, "unparsed_tail_bytes": max(0, size - sum(int(x.get("size_bytes", 0)) for x in boxes))}
             if file_format in {"mkv", "webm"}:
                 header = stream.read(4096)
-                return {"container": "Matroska/WebM EBML", "ebml_signature_valid": header.startswith(b"\x1aE\xdf\xa3"), "header_bytes_available": len(header), "segment_marker_present": b"\x18S\x80g" in header}
+                walked = matroska_structure(path)
+                end = walked["logical_end"]
+                return {"container": "Matroska/WebM EBML", "ebml_signature_valid": header.startswith(b"\x1aE\xdf\xa3"), "header_bytes_available": len(header), "segment_marker_present": b"\x18S\x80g" in header, "logical_end_offset": end, "unparsed_tail_bytes": size - end if end is not None else None, "structure_warnings": walked["warnings"]}
             if file_format == "avi":
                 header = stream.read(64)
                 return {"container": "RIFF AVI", "riff_signature_valid": header[:4] == b"RIFF", "avi_form_valid": header[8:12] == b"AVI ", "declared_riff_size": int.from_bytes(header[4:8], "little") if len(header) >= 8 else None, "actual_riff_data_size": max(0, size - 8)}
@@ -144,35 +152,49 @@ class VideoTools:
 
     @classmethod
     def _audio_analysis(cls, path: Path) -> dict[str, Any]:
+        limit = budget("INFOSEC_MAX_VIDEO_AUDIO_SECONDS", cls.MAX_AUDIO_SECONDS, 3600)
         command = [
             cls._ffmpeg(), "-hide_banner", "-v", "error", "-i", str(path),
             "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000",
-            "-t", str(cls.MAX_AUDIO_SECONDS), "-f", "s16le", "pipe:1",
+            "-t", str(limit + 1), "-f", "s16le", "pipe:1",
         ]
         try:
-            completed = subprocess.run(command, capture_output=True, timeout=45, check=False)
+            completed = subprocess.run(command, capture_output=True, timeout=300, check=False)
         except (OSError, subprocess.TimeoutExpired) as error:
             return {"present": None, "analysis": "unavailable", "note": f"Audio stream inspection failed: {type(error).__name__}."}
         if completed.returncode != 0 or not completed.stdout:
             return {"present": False, "analysis": "no decodable audio stream"}
-        raw = completed.stdout[:cls.MAX_AUDIO_BYTES]
+        raw = completed.stdout[: limit * 32_000]
         samples = np.frombuffer(raw[:len(raw) - (len(raw) % 2)], dtype="<i2").astype(np.int64)
         if samples.size == 0:
             return {"present": True, "analysis": "empty decoded audio stream"}
-        details = AudioForensicsAnalyzer.analyze_channel(samples, 16000, 16)
+        truncated = len(completed.stdout) > limit * 32_000
+        step = cls.AUDIO_WINDOW_SECONDS * 16_000
+        noise: list[dict[str, Any]] = []
+        phase: list[dict[str, Any]] = []
+        sections: list[dict[str, Any]] = []
+        for start in range(0, samples.size, step):
+            chunk = samples[start:start + step]
+            offset = start / 16000
+            details = AudioForensicsAnalyzer.analyze_channel(chunk, 16000, 16)
+            noise.extend({**w, "start_seconds": round(offset + w["start_seconds"], 4)} for w in details["windowed_noise_floor"]["windows"])
+            phase.extend({**p, "boundary_seconds": round(offset + p["boundary_seconds"], 5)} for p in details["phase_discontinuities"]["possible_reversals"])
+            sections.append({"start_seconds": round(offset, 3), "duration_seconds": round(chunk.size / 16000, 3), "crest_factor": details["crest_factor"]})
+        seconds = round(samples.size / 16000, 3)
         return {
             "present": True,
             "sample_rate_hz": 16000,
             "channels_analysed": 1,
-            "duration_analysed_seconds": round(samples.size / 16000, 3),
-            "analysis_truncated": completed.stdout and len(completed.stdout) >= cls.MAX_AUDIO_BYTES,
+            "duration_analysed_seconds": seconds,
+            "analysed_range_seconds": [0.0, seconds],
+            "analysis_limit_seconds": limit,
+            "analysis_truncated": truncated,
             "signal_indicators": {
-                "crest_factor": details.get("crest_factor"),
-                "spectral_flatness": details.get("spectral_flatness"),
-                "windowed_noise_floor": details.get("windowed_noise_floor"),
-                "phase_discontinuities": details.get("phase_discontinuities"),
+                "sections": sections,
+                "windowed_noise_floor": {"window_count": len(noise), "windows": noise[:500], "noisy_segments": noisy_segments(noise)},
+                "phase_discontinuities": {"possible_reversals": phase[:100]},
             },
-            "note": "The first 30 seconds are decoded as mono 16 kHz for bounded stream-level indicators. Original audio is not modified during analysis.",
+            "note": f"Seconds 0 to {seconds} of the first audio stream were decoded as mono 16 kHz." + (" Audio after this point was not analysed." if truncated else " The whole decoded stream was covered."),
         }
 
     @classmethod
@@ -215,12 +237,25 @@ class VideoTools:
             all_markers: list[dict[str, Any]] = []
             total_lsb_values = 0
             one_bits = 0
-            frames_to_scan = min(total_frames, cls.MAX_ANALYSIS_FRAMES)
+            frame_limit = budget("INFOSEC_MAX_VIDEO_FRAMES", cls.MAX_ANALYSIS_FRAMES, cls.MAX_FRAMES)
+            pixel_limit = budget("INFOSEC_MAX_VIDEO_PIXELS", cls.MAX_ANALYSIS_PIXELS, 50_000_000_000)
+            # At least one frame, unless a single frame is larger than the pixel budget.
+            frames_to_scan = min(max(1, min(total_frames, frame_limit)), pixel_limit // (width * height))
             target_frames = set(np.linspace(0, frames_to_scan - 1, min(cls.MAX_FRAME_SAMPLES, frames_to_scan), dtype=int).tolist())
             frame_index = 0
-            for raw_frame in generator:
+            for raw_frame in itertools.islice(generator, frames_to_scan):
+                frame = np.frombuffer(raw_frame, dtype=np.uint8).reshape(height, width, 3)
+                # Every frame within the budget gets LSB counting and a marker scan.
+                lsb = frame & 1
+                total_lsb_values += int(lsb.size)
+                one_bits += int(np.count_nonzero(lsb))
+                if len(all_markers) < 50:
+                    for order, view in (("RGB", frame), ("BGR", frame[:, :, ::-1])):
+                        values = view.reshape(-1)[:1_000_000]
+                        for bit_order in ("big", "little"):
+                            for marker in cls._stream_scan(values, order, bit_order)["markers"]:
+                                all_markers.append({"frame_number": frame_index + 1, **marker, "channel_order": order, "bit_order": bit_order})
                 if frame_index in target_frames:
-                    frame = np.frombuffer(raw_frame, dtype=np.uint8).reshape(height, width, 3)
                     luma = (0.2126 * frame[:, :, 0] + 0.7152 * frame[:, :, 1] + 0.0722 * frame[:, :, 2]).astype(np.uint8)
                     histogram = np.bincount(luma.reshape(-1), minlength=256).astype(np.float64)
                     probabilities = histogram / max(1, histogram.sum())
@@ -231,29 +266,21 @@ class VideoTools:
                         "std_rgb": [round(float(v), 2) for v in frame.reshape(-1, 3).std(axis=0)],
                         "luma_entropy_bits": round(entropy, 4),
                     })
-                    if len(all_markers) < 50:
-                        for order, idxs in (("RGB", (0, 1, 2)), ("BGR", (2, 1, 0))):
-                            values = frame[:, :, list(idxs)].reshape(-1)
-                            for bit_order in ("big", "little"):
-                                scan = cls._stream_scan(values, order, bit_order)
-                                for marker in scan["markers"]:
-                                    all_markers.append({"frame_number": frame_index + 1, **marker, "channel_order": order, "bit_order": bit_order})
-                    lsb = frame & 1
-                    total_lsb_values += int(lsb.size)
-                    one_bits += int(lsb.sum())
                 frame_index += 1
-                if frame_index >= frames_to_scan:
-                    break
         finally:
             generator.close()
         audio = cls._audio_analysis(path)
         warnings: list[str] = []
+        if not frames_to_scan:
+            warnings.append(f"No video frame could be analysed: one {width}x{height} frame exceeds the pixel budget of {pixel_limit:,}.")
         if metadata["frame_rate_fps"] < 1:
             warnings.append("Frame rate is unusually low or could not be measured precisely.")
-        if total_frames > cls.MAX_ANALYSIS_FRAMES:
-            warnings.append(f"Video analysis was bounded to the first {cls.MAX_ANALYSIS_FRAMES:,} frames.")
+        container = cls._container_analysis(Path(path), file_format)
+        if container.get("unparsed_tail_bytes"):
+            warnings.append(f"{container['unparsed_tail_bytes']:,} bytes follow the parsed video container.")
+        warnings.extend(container.get("structure_warnings", []))
         if all_markers:
-            warnings.append("Recognizable markers were found in sampled frame LSB streams; inspect the frame and offset details.")
+            warnings.append("Recognizable markers were found in analysed frame LSB streams; inspect the frame and offset details.")
         return {
             "file_name": Path(path).name,
             "format": file_format,
@@ -261,13 +288,17 @@ class VideoTools:
             "file_size_bytes": Path(path).stat().st_size,
             "video": {
                 **metadata,
-                "container_analysis": cls._container_analysis(Path(path), file_format),
+                "container_analysis": container,
+                "frames_analysed": frame_index,
+                "frames_skipped": max(0, total_frames - frame_index),
                 "sampled_frame_count": len(sampled),
                 "sampled_frames": sampled,
                 "lsb_scan": {
                     "sampled_frame_count": len(sampled),
+                    "frames_scanned": frame_index,
+                    "values_scanned_for_markers_per_frame": min(1_000_000, width * height * 3),
                     "total_rgb_values_sampled": total_lsb_values,
-                    "lsb_one_percentage": round(one_bits / max(1, total_lsb_values) * 100, 5),
+                    "lsb_one_percentage": round(one_bits / total_lsb_values * 100, 5) if total_lsb_values else None,
                     "marker_matches": all_markers[:50],
                     "channel_orders_tested": ["RGB", "BGR"],
                     "bit_orders_tested": ["big", "little"],
@@ -280,11 +311,14 @@ class VideoTools:
                 "analysis_limits": {
                     "sampled_frames": len(sampled),
                     "maximum_sampled_frames": cls.MAX_FRAME_SAMPLES,
-                    "audio_analysis_seconds": cls.MAX_AUDIO_SECONDS,
+                    "audio_analysis_seconds": audio.get("analysis_limit_seconds", cls.MAX_AUDIO_SECONDS),
+                    "frame_limit": frame_limit,
+                    "pixel_limit": pixel_limit,
+                    "frame_analysis_truncated": frame_index < total_frames,
                     "maximum_file_size_bytes": cls.MAX_FILE_SIZE,
                 },
                 "notes": [
-                    "Frame statistics are sampled evenly across the analysed frame window; they are not a frame-by-frame certification.",
+                    "LSB counts and marker scans cover every analysed frame (marker scan: first 1,000,000 channel values of each); colour statistics are shown for evenly spaced samples.",
                     "The payload capacity estimate assumes three 8-bit colour channels and excludes headers and per-frame alignment overhead.",
                     "Video/audio indicators are descriptive and do not prove concealment or tampering.",
                 ],
@@ -337,7 +371,7 @@ class VideoFrameProcessor:
         carrier_path, payload_path, output_path = map(Path, (carrier_path, payload_path, output_path))
         if output_path.suffix.lower() != ".mkv":
             raise ValueError("Lossless video embedding writes Matroska .mkv output using the FFV1 codec.")
-        if output_path.exists():
+        if os.path.lexists(output_path):
             raise FileExistsError(f"Output file already exists: {output_path}")
         if output_path.resolve() == carrier_path.resolve() or output_path.resolve() == payload_path.resolve():
             raise ValueError("Video output must not overwrite the carrier or payload.")
@@ -380,7 +414,8 @@ class VideoFrameProcessor:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         reader = VideoTools._reader(carrier_path)
         writer = None
-        created = False
+        staging = tempfile.TemporaryDirectory(prefix="infosec-video-out-")
+        staged = Path(staging.name) / "output.mkv"
         try:
             input_meta = next(reader)
             writer_options = {
@@ -395,8 +430,7 @@ class VideoFrameProcessor:
             if cls._has_audio_stream(carrier_path):
                 writer_options["audio_path"] = str(carrier_path)
                 writer_options["audio_codec"] = "flac"
-            writer = imageio_ffmpeg.write_frames(str(output_path), (width, height), **writer_options)
-            created = True
+            writer = imageio_ffmpeg.write_frames(str(staged), (width, height), **writer_options)
             writer.send(None)
             sequential_cursor = 0
             body_cursor = 0
@@ -436,6 +470,8 @@ class VideoFrameProcessor:
                 raise ValueError("Video ended before the encrypted payload could be written.")
             writer.close()
             writer = None
+            with staged.open("rb") as source, exclusive_binary_file(output_path) as destination:
+                shutil.copyfileobj(source, destination)
             return output_path
         except Exception:
             if writer is not None:
@@ -443,11 +479,10 @@ class VideoFrameProcessor:
                     writer.close()
                 except Exception:
                     pass
-            if created and output_path.exists():
-                output_path.unlink(missing_ok=True)
             raise
         finally:
             reader.close()
+            staging.cleanup()
 
     @classmethod
     def extract(cls, carrier_path: Path, output_dir: Path, placement_password: str | None = None) -> Path:
@@ -548,12 +583,11 @@ class VideoFrameProcessor:
             if remaining_body:
                 raise ValueError("Encrypted video payload is truncated.")
             envelope = bytes(envelope_prefix + body[:payload_size - bootstrap_size])
-            plaintext_package = PayloadCrypto.decrypt(envelope, placement_password)
-            decoded = PayloadCodec.decode(plaintext_package)
+            # Return the wrapper: the shared workflow decrypts it and can tell it was encrypted.
             output_dir.mkdir(parents=True, exist_ok=True)
-            output_path = output_dir / decoded["filename"]
+            output_path = output_dir / PayloadCrypto.WRAPPED_FILENAME
             with exclusive_binary_file(output_path) as stream:
-                stream.write(decoded["payload"])
+                stream.write(envelope)
             return output_path
         except StopIteration as error:
             raise ValueError("Video contains no decodable frames.") from error

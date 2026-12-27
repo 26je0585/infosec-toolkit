@@ -171,3 +171,65 @@ class AudioForensicsAnalyzer:
                 "concealed content, editing, or tampering."
             ),
         }
+
+
+def noisy_segments(windows: list[dict], limit: int = 20) -> list[dict[str, float]]:
+    """Merge windows that are noise-like *and* stand out from the recording.
+
+    A recording that is noise throughout has no stand-out segment.
+    """
+    if not windows:
+        return []
+    median_flatness = float(np.median([w.get("spectral_flatness", 0.0) for w in windows]))
+    median_rms = float(np.median([w.get("rms_amplitude", 0.0) for w in windows]))
+    segments: list[dict[str, float]] = []
+    for window in windows:
+        rms = float(window.get("rms_amplitude", 0.0))
+        if float(window.get("spectral_flatness", 0.0)) < 0.3 or rms < 50:
+            continue
+        if median_flatness >= 0.15 and rms <= 3 * median_rms:
+            continue
+        start = float(window["start_seconds"])
+        end = start + float(window["duration_seconds"])
+        if segments and start - segments[-1]["end_seconds"] <= 0.05:
+            segments[-1]["end_seconds"] = round(end, 4)
+        else:
+            segments.append({"start_seconds": round(start, 4), "end_seconds": round(end, 4)})
+    return segments[:limit]
+
+
+def echo_evidence(segment: np.ndarray, sample_rate_hz: int) -> tuple[float, float] | None:
+    """Return (lag_ms, peak) when a delayed copy survives linear-prediction whitening.
+
+    Whitening removes tones and short-term resonance, which would otherwise
+    look like repetition. Highly predictable (tonal) windows are not judged.
+    """
+    values = np.asarray(segment, dtype=np.float64)
+    values = values - values.mean() if values.size else values
+    if values.size < 2048 or not np.any(values):
+        return None
+    # Keep the predictor shorter than the shortest lag being searched (~0.9 ms).
+    order = max(8, min(32, int(sample_rate_hz * 0.0008)))
+    size = 1 << (2 * values.size - 1).bit_length()
+    auto = np.fft.irfft(np.abs(np.fft.rfft(values, size)) ** 2, size)[: order + 1]
+    matrix = auto[np.abs(np.subtract.outer(np.arange(order), np.arange(order)))]
+    matrix[np.diag_indices(order)] += auto[0] * 1e-9
+    try:
+        weights = np.linalg.solve(matrix, auto[1:])
+    except np.linalg.LinAlgError:
+        return None
+    predicted = np.convolve(values, np.concatenate(([0.0], weights)))[: values.size]
+    residual = (values - predicted)[order:]
+    energy = float(np.dot(residual, residual))
+    if energy <= float(auto[0]) * 1e-3:
+        return None
+    correlation = np.fft.irfft(np.abs(np.fft.rfft(residual, size)) ** 2, size) / energy
+    low = max(order + 1, int(sample_rate_hz * 0.0009))
+    high = min(int(sample_rate_hz * 0.5), residual.size // 2)
+    if high <= low:
+        return None
+    lag = low + int(np.argmax(correlation[low:high]))
+    peak = float(correlation[lag])
+    if peak < 0.2 or peak < 6 / np.sqrt(residual.size):
+        return None
+    return round(lag / sample_rate_hz * 1000, 3), round(peak, 4)

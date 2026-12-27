@@ -270,8 +270,16 @@ class ZipArchivePlugin(BasePlugin):
             if info.is_dir():
                 continue
             if int(budget["count"]) >= self.MAX_NESTED_IMAGE_COUNT:
-                budget["limited"] = True
-                break
+                # Keep counting so the report states how many were not analysed.
+                try:
+                    with archive.open(info, "r") as member_stream:
+                        if looks_like_image_prefix(member_stream.read(16)):
+                            budget["skipped"] = int(budget.get("skipped", 0)) + 1
+                            budget["limited"] = True
+                except (KeyError, OSError, RuntimeError, zipfile.BadZipFile, NotImplementedError):
+                    budget["skipped"] = int(budget.get("skipped", 0)) + 1
+                    budget["limited"] = True
+                continue
             if info.flag_bits & 1:
                 # Do not attempt to decrypt an archive member just to inspect it.
                 if Path(info.filename).suffix.lower() in {".png", ".bmp", ".jpg", ".jpeg", ".gif", ".tif", ".tiff", ".webp"}:
@@ -367,25 +375,23 @@ class ZipArchivePlugin(BasePlugin):
                     }
                     findings.append(nested_entry)
                     if depth + 1 >= self.MAX_NESTED_DEPTH:
-                        has_deeper_archive = False
+                        # Images in the last opened level are still analysed;
+                        # archives below it are counted but not opened.
+                        image_findings.extend(self._nested_images(nested, f"{path_name}!/", image_budget))
+                        deeper = 0
                         for child in nested_infos:
                             if child.is_dir():
                                 continue
-                            if child.filename.lower().endswith((".zip", ".jar")):
-                                has_deeper_archive = True
-                                break
-                            if child.flag_bits & 1:
-                                continue
-                            try:
-                                with nested.open(child, "r") as child_stream:
-                                    child_prefix = child_stream.read(4)
-                                if child_prefix in {b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"}:
-                                    has_deeper_archive = True
-                                    break
-                            except (OSError, RuntimeError, zipfile.BadZipFile, NotImplementedError):
-                                continue
-                        if has_deeper_archive:
-                            findings.append({"path": path_name, "depth": depth + 1, "status": "skipped_depth_limit"})
+                            found = child.filename.lower().endswith((".zip", ".jar"))
+                            if not found and not child.flag_bits & 1:
+                                try:
+                                    with nested.open(child, "r") as child_stream:
+                                        found = child_stream.read(4) in {b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"}
+                                except (OSError, RuntimeError, zipfile.BadZipFile, NotImplementedError):
+                                    continue
+                            deeper += found
+                        if deeper:
+                            findings.append({"path": path_name, "depth": depth + 1, "status": "skipped_depth_limit", "skipped_count": deeper, "depth_limit": self.MAX_NESTED_DEPTH})
                     else:
                         findings.extend(self._nested_archives(nested, f"{path_name}!/", depth + 1, budget, image_findings, image_budget))
             except (zipfile.BadZipFile, OSError, RuntimeError, NotImplementedError):
@@ -595,6 +601,8 @@ class ZipArchivePlugin(BasePlugin):
                         "nested_image_findings": nested_image_findings[:500],
                         "nested_image_analysis_limited": bool(nested_image_budget["limited"]),
                         "nested_image_analysis_count": int(nested_image_budget["count"]),
+                        "nested_image_skipped_count": int(nested_image_budget.get("skipped", 0)),
+                        "nested_image_count_limit": self.MAX_NESTED_IMAGE_COUNT,
                         "embedded_signature_findings": embedded_signature_findings,
                         "member_signature_scan_count": int(member_signature_budget["count"]),
                         "member_signature_scan_bytes": int(member_signature_budget["bytes"]),

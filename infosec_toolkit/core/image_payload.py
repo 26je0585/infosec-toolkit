@@ -23,6 +23,23 @@ class ImagePayloadProcessor:
     IMAGE_V4_BOOTSTRAP = struct.Struct(">8sI16s12s")
 
     @classmethod
+    def locate_protected_payload(cls, rgb_values: np.ndarray) -> dict[str, int] | None:
+        """Recognise a version 4 locator. Nothing is decrypted or authenticated."""
+        size = cls.IMAGE_V4_BOOTSTRAP.size
+        if rgb_values.size < size * 8:
+            return None
+        preamble = cls._read_lsb_bytes(rgb_values, size)
+        if not preamble.startswith(cls.IMAGE_V4_BOOTSTRAP_MAGIC):
+            return None
+        ciphertext_size = cls.IMAGE_V4_BOOTSTRAP.unpack(preamble)[1]
+        outer = PayloadCodec.HEADER.size + len(PayloadCrypto.WRAPPED_FILENAME.encode("utf-8"))
+        if not PayloadCrypto.TAG_SIZE <= ciphertext_size <= PayloadCrypto.MAX_PLAINTEXT_SIZE + PayloadCrypto.TAG_SIZE:
+            return None
+        if (outer + ciphertext_size) * 8 > rgb_values.size - size * 8:
+            return None
+        return {"version": PayloadCrypto.IMAGE_VERSION, "declared_ciphertext_bytes": ciphertext_size}
+
+    @classmethod
     def _load_pixels(
         cls,
         image_path: Path,
@@ -423,6 +440,22 @@ class ImagePayloadProcessor:
             position_key = PayloadCrypto.derive_position_key(
                 placement_password, salt, PayloadCrypto.IMAGE_VERSION
             )
+            # The sampler is prefix-stable, so authenticate the small wrapper
+            # header first. A forged length is rejected before any large
+            # position table or buffer is allocated.
+            head_positions = PayloadCrypto.csprng_sample_channel_positions(
+                outer_prefix_size * 8, available_channels, position_key
+            )
+            head = np.packbits((rgb_values[preamble_bits + head_positions] & 1).astype(np.uint8)).tobytes()
+            try:
+                head_info = PayloadCodec.inspect_header(head[:PayloadCodec.HEADER.size])
+                if (
+                    head[PayloadCodec.HEADER.size:] != wrapper_filename
+                    or head_info["payload_size"] != PayloadCrypto.BOOTSTRAP_SIZE + ciphertext_size
+                ):
+                    raise ValueError("Wrapper mismatch.")
+            except ValueError:
+                raise ValueError("Password is incorrect or image data was modified.") from None
             positions = PayloadCrypto.csprng_sample_channel_positions(
                 required_bits, available_channels, position_key
             )

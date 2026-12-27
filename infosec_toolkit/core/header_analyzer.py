@@ -2,6 +2,7 @@ from pathlib import Path
 from typing import Any
 
 from .file_detector import FileDetector
+from .media_containers import WALKERS
 from .signature_scanner import EmbeddedSignatureScanner
 
 
@@ -175,8 +176,11 @@ class HeaderAnalyzer:
     def _check_pdf_end(self, file_path: Path) -> dict[str, Any]:
         # A valid ZIP tail is more specific than a generic non-whitespace tail.
         # Report its full byte length, including EOCD's zero-valued comment size.
+        # An attached ZIP/DOCX sits inside a PDF object, so the document's
+        # %%EOF follows it. A ZIP is appended only when no %%EOF follows its end.
         appended_zip = FileDetector.find_appended_zip_bounds(file_path)
-        if appended_zip is not None:
+        last_eof = self._find_last_marker(file_path, b"%%EOF")
+        if appended_zip is not None and (last_eof is None or last_eof < appended_zip[1]):
             start, _end = appended_zip
             appended_bytes = file_path.stat().st_size - start
             return {
@@ -246,6 +250,47 @@ class HeaderAnalyzer:
             "note": "Bytes follow the ZIP end record." if appended else "No bytes follow the ZIP end record.",
         }
 
+    def _check_walked_end(self, file_path: Path, file_format: str) -> dict[str, Any]:
+        method, walker = WALKERS[file_format]
+        structure = walker(file_path)
+        end = structure["logical_end"]
+        if end is None:
+            return {**self._not_checked(" ".join(structure["warnings"])), "method": method}
+        # Zero or whitespace padding is not treated as hidden content.
+        found = self._count_non_whitespace_tail(file_path, end) > 0
+        tail = file_path.stat().st_size - end if found else 0
+        return {
+            "checked": True,
+            "detected": found,
+            "appended_bytes": tail,
+            "offset_bytes": end,
+            "method": method,
+            "note": "Unclaimed bytes follow the end of the container." if found else "No data follows the end of the container.",
+        }
+
+    def _check_text_end(self, file_path: Path) -> dict[str, Any]:
+        size = file_path.stat().st_size
+        bounds = FileDetector.find_appended_zip_bounds(file_path)
+        if bounds is not None:
+            start, end = bounds
+            extra = size - end
+            return {
+                "checked": True, "detected": True, "appended_bytes": size - start, "offset_bytes": start,
+                "method": "Validated ZIP archive appended after text",
+                "note": "A valid ZIP archive follows the text." + (f" {extra} unclaimed bytes follow the archive." if extra else ""),
+            }
+        end_record = self._find_last_marker(file_path, b"PK\x05\x06")
+        logical_end = FileDetector.find_zip_logical_end(file_path) if end_record is not None else None
+        if logical_end is not None and logical_end < size:
+            return {
+                "checked": True, "detected": True, "appended_bytes": size - logical_end, "offset_bytes": logical_end,
+                "method": "ZIP end record inside text",
+                "note": "ZIP data is embedded in the text and unclaimed bytes follow it.",
+            }
+        return self._not_checked(
+            "Plain text has no end marker, so appended text cannot be told apart from content."
+        )
+
     def analyze(self, file_path: Path, file_format: str) -> dict[str, Any]:
         if not file_path.exists():
             raise FileNotFoundError(f"File not found: {file_path}")
@@ -281,8 +326,10 @@ class HeaderAnalyzer:
                     "checked": False,
                     "note": "No built-in container parser is registered for this plugin format.",
                 },
-                "appended_data": self._not_checked(
-                    "The plugin format does not provide a built-in end-marker check."
+                "appended_data": (
+                    self._check_walked_end(file_path, file_format)
+                    if file_format in WALKERS
+                    else self._not_checked("The plugin format does not provide a built-in end-marker check.")
                 ),
                 "embedded_signature_scan": EmbeddedSignatureScanner.scan(file_path, file_format),
             }
@@ -321,14 +368,21 @@ class HeaderAnalyzer:
                 "note": "DOCX is a ZIP-based package; ZIP end-record inspection is used instead.",
             }
             appended_data = self._check_docx_zip_end(file_path)
+        elif file_format == "zip":
+            container_size_check = {
+                "checked": False,
+                "note": "ZIP has no file-size field; the end-of-central-directory record is used instead.",
+            }
+            appended_data = self._check_docx_zip_end(file_path)
+        elif file_format in WALKERS:
+            container_size_check = {"checked": False, "note": "The container structure is walked instead."}
+            appended_data = self._check_walked_end(file_path, file_format)
         else:
             container_size_check = {
                 "checked": False,
                 "note": "Plain text has no standard container-size field.",
             }
-            appended_data = self._not_checked(
-                "Appended-data detection is not meaningful for ordinary plain text."
-            )
+            appended_data = self._check_text_end(file_path)
 
         ascii_preview = "".join(
             chr(byte) if 32 <= byte <= 126 else "." for byte in header

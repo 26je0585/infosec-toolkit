@@ -25,15 +25,17 @@ New password-protected PNG/BMP carriers use image transport version 4. Argon2id 
 
 Compatibility is preserved: version 1 uses the legacy master-key schedule; version 2 uses its original HKDF labels and HMAC-SHA256 Feistel permutation; version 3 uses separate HKDF labels and an AES-CTR CSPRNG to select unique eight-channel blocks. Existing version 1, 2 and 3 image carriers remain readable. Video protected payloads continue to use version 3 so the video transport remains compatible with existing version 3 carriers.
 
+Analysis recognises the version 4 locator in PNG/BMP files and reports that a protected payload is present. It does not decrypt or inspect it. Extraction authenticates the small wrapper header before sampling the full position set, so a forged length is rejected cheaply.
+
 ### Read-only image formats
 
-The image plugin identifies GIF87a/GIF89a, classic TIFF and BigTIFF byte-order signatures, and RIFF/WEBP form headers from file content. GIF, TIFF and WebP use Pillow for decoded pixel/channel statistics, metadata and frame counts. Multi-frame files report frame count, but the pixel/channel/LSB metrics currently describe only the first frame. WebP also compares the RIFF declared length with the physical file size and reports a size mismatch as a structural indicator. These formats are analysis-only: deep container-specific parsing and payload embedding are not claimed.
+The image plugin identifies GIF, classic TIFF/BigTIFF and RIFF/WebP from content. GIF blocks, TIFF directories and data offsets, and the WebP RIFF length are walked to find trailing data. Frames of multi-frame files are analysed within a budget (64 frames and 100,000,000 pixels by default) and skipped frames are reported; histograms and bit planes describe frame 1. These formats are analysis-only.
 
 ## WAV audio analysis and payloads
 
 Payload embedding uses one LSB per integer PCM sample. 8-, 16-, 24- and 32-bit PCM are supported; floating-point and unsupported WAV encodings are rejected. The interleaved stream is preserved in frame/channel order. Capacity and carrier-size checks run before output creation.
 
-Analysis reports full WAV metadata and duration while decoding at most the configured sample window (default 100,000 frames and eight channels). It calculates amplitude/RMS/peak/clipping/zero crossings, FFT dominant frequencies, spectral centroid/rolloff, frequency-band energy, spectral flatness, bounded LSB streams, windowed noise-floor changes, phase/reversal cues, echo/repetition candidates and channel relationships. Stereo interleaved sample scans complement the separate-channel scans. Heuristics can be affected by music, speech, silence and ordinary edits.
+Analysis covers the complete recording in bounded windows (100,000 frames each, up to eight channels). It calculates amplitude/RMS/peak/clipping/zero crossings, frequency measures, spectral flatness, LSB streams, noise-like segments, phase cues, repetition candidates and channel relationships. Echo evidence requires an autocorrelation peak that survives linear-prediction whitening. These are heuristics; music, speech and ordinary edits can affect them.
 
 The spectrogram exporter uses a short-time Fourier transform and is owned by the audio plugin, not the image plugin.
 
@@ -57,7 +59,7 @@ ZIP payload embedding adds a dedicated stored member. It does not extract archiv
 
 ## Video analysis and payloads
 
-The video plugin uses FFmpeg through `imageio-ffmpeg` to identify metadata, sample frames, compute RGB/luma statistics, scan frame LSB streams, inspect container structure and decode a bounded audio segment (currently limited to the configured first segment). Frame sampling, audio duration, total file size, frame count and pixels per frame are bounded.
+The video plugin uses FFmpeg through `imageio-ffmpeg`. Within the frame and pixel budgets every frame receives LSB counting and a marker scan (first 1,000,000 channel values per frame); colour statistics are sampled from 12 frames of the analysed range. Audio is decoded as mono 16 kHz up to 600 seconds. Matroska segments are walked for truncation and trailing data. Skipped portions are reported.
 
 Payload embedding writes a new Matroska `.mkv` carrier with FFV1 lossless video. A plain package is placed sequentially across frame RGB LSBs. Protected data uses the common authenticated envelope and a frame-derived placement key. Version 3 uses the AES-CTR CSPRNG with unbiased sampling to choose unique channel blocks; version 1/2 carriers continue to use their original HMAC Feistel placement. Extraction regenerates the same locations. The capacity estimate is approximate and excludes alignment/header overhead. Lossy re-encoding commonly alters LSB values; `verify-video` compares the payload hashes for one supplied original/re-encoded pair.
 

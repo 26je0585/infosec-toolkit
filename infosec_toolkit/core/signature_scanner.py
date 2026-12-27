@@ -1,9 +1,33 @@
 from __future__ import annotations
 
+import mmap
+import re
 import struct
 import zlib
 from pathlib import Path
 from typing import Any
+
+
+def plausible_stream_signature(packed: bytes, offset: int, label: str) -> bool:
+    """Reject chance hits of three-byte magics in packed LSB noise."""
+    head = packed[offset:offset + 10]
+    if label == "JPEG":
+        if len(head) < 6 or head[3] not in (*range(0xE0, 0xF0), 0xDB):
+            return False
+        length = int.from_bytes(head[4:6], "big")
+        following = offset + 4 + length
+        return length >= 2 and (following >= len(packed) or packed[following] == 0xFF)
+    if label == "GZIP":
+        return len(head) == 10 and not head[3] & 0xE0 and head[8] in (0, 2, 4) and (head[9] <= 13 or head[9] == 255)
+    return True
+
+
+def find_stream_signature(packed: bytes, signature: bytes, label: str) -> int:
+    """Return the first plausible offset of ``signature``, or -1."""
+    offset = packed.find(signature)
+    while offset >= 0 and not plausible_stream_signature(packed, offset, label):
+        offset = packed.find(signature, offset + 1)
+    return offset
 
 
 class EmbeddedSignatureScanner:
@@ -200,6 +224,34 @@ class EmbeddedSignatureScanner:
         return False
 
     @classmethod
+    def _attachment_ranges(cls, file_path: Path) -> list[tuple[int, int]]:
+        """Byte ranges of PDF embedded-file streams (attachments).
+
+        The file is memory-mapped rather than read into memory, is subject to
+        the signature-scan size limit, and each byte range is searched once.
+        """
+        size = file_path.stat().st_size
+        if size == 0 or size > cls.MAX_SCAN_BYTES:
+            return []
+        ranges: list[tuple[int, int]] = []
+        with file_path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            searched_to = 0
+            for match in re.finditer(rb"/Type\s*/EmbeddedFile\b", data):
+                if match.start() < searched_to:
+                    continue
+                start = data.find(b"stream", match.end(), match.end() + 4096)
+                if start < 0 or data.find(b"endobj", match.end(), start) >= 0:
+                    continue
+                end = data.find(b"endstream", start + 6)
+                if end < 0:
+                    break  # no later stream can be terminated either
+                ranges.append((start, end))
+                searched_to = end
+                if len(ranges) >= cls.MAX_MATCHES:
+                    break
+        return ranges
+
+    @classmethod
     def scan(cls, file_path: Path, expected_format: str | None = None) -> dict[str, Any]:
         file_path = Path(file_path)
         file_size = file_path.stat().st_size
@@ -258,6 +310,10 @@ class EmbeddedSignatureScanner:
                 carry = data[-overlap:] if overlap else b""
 
         matches.sort(key=lambda item: (item["offset_bytes"], item["signature"]))
+        if normalized_format == "pdf":
+            ranges = cls._attachment_ranges(file_path)
+            for item in matches:
+                item["inside_pdf_attachment"] = any(a <= item["offset_bytes"] < b for a, b in ranges)
         return {
             "performed": True,
             "matches": matches,

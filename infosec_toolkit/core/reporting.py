@@ -119,6 +119,16 @@ def _review_points(data: dict[str, Any]) -> list[tuple[str, str]]:
             if severity in {"REVIEW", "INFO", "OK"} and isinstance(message, str) and message.strip():
                 points.append((severity, sanitize_terminal_text(message)))
 
+    if data.get("protected_payload_locator"):
+        points.append(("REVIEW", "A password-protected toolkit payload locator is present in the image. Its content was not decrypted or inspected."))
+    frame_info = data.get("frame_analysis")
+    if isinstance(frame_info, dict):
+        flagged = [str(f["frame_number"]) for f in frame_info.get("frames", []) if f.get("frame_number", 1) > 1 and f.get("lsb_signature_types")]
+        if flagged:
+            points.append(("REVIEW", "LSB file signatures or payload markers found in frame(s): " + ", ".join(flagged[:8]) + "."))
+        if frame_info.get("frames_skipped"):
+            points.append(("INFO", f"{frame_info['frames_skipped']:,} of {frame_info['frames_total']:,} image frames were skipped by the analysis budget."))
+
     fmt = str(data.get("format", "")).lower()
     is_video = data.get("media_type") == "video" or fmt in {"mp4", "mov", "mkv", "webm", "avi", "video"}
 
@@ -132,8 +142,9 @@ def _review_points(data: dict[str, Any]) -> list[tuple[str, str]]:
                 appended_bytes = appended.get("appended_bytes")
                 suffix = f" ({_format_size(appended_bytes)})" if isinstance(appended_bytes, (int, float)) else ""
                 method = appended.get("method")
-                detail = f" after {method}" if isinstance(method, str) and method else ""
-                points.append(("REVIEW", f"Appended data detected{suffix}{detail}. Inspect the trailing content."))
+                detail = f" ({method})" if isinstance(method, str) and method else ""
+                note = str(appended.get("note") or "Inspect the trailing content.")
+                points.append(("REVIEW", f"Appended data detected{suffix}{detail}. {note}"))
             elif appended.get("checked") is False:
                 points.append(("INFO", "Appended-data check was not performed: " + str(appended.get("note", "no supported end-marker check is available."))))
             elif appended.get("detected") is None and appended.get("checked") is True:
@@ -145,6 +156,11 @@ def _review_points(data: dict[str, Any]) -> list[tuple[str, str]]:
 
         signature_scan = header.get("embedded_signature_scan", {})
         matches = signature_scan.get("matches", []) if isinstance(signature_scan, dict) else []
+        if isinstance(matches, list):
+            attached = [m for m in matches if isinstance(m, dict) and m.get("inside_pdf_attachment")]
+            matches = [m for m in matches if m not in attached]
+            if attached:
+                points.append(("INFO", f"{len(attached):,} file signature(s) lie inside PDF attachment data; see the attachment details."))
         if isinstance(matches, list) and matches:
             labels = sorted({str(item.get("signature", "unknown signature")) for item in matches if isinstance(item, dict)})
             preview = ", ".join(labels[:3])
@@ -184,12 +200,16 @@ def _review_points(data: dict[str, Any]) -> list[tuple[str, str]]:
             points.append(("REVIEW", str(warning)))
         scan = data.get("lsb_stream_scan", {})
         signature_count, marker_count, string_count = _nested_scan_findings(scan)
+        # Lossy JPEG pixels do not preserve hidden LSB data, so chance text or
+        # signature hits there are reported without raising a review.
+        level = "INFO" if fmt == "jpeg" else "REVIEW"
+        suffix = " Likely JPEG compression noise." if fmt == "jpeg" else ""
         if marker_count:
             points.append(("REVIEW", f"Found {marker_count} toolkit payload marker(s) in image LSB streams."))
         elif signature_count:
-            points.append(("REVIEW", f"Found {signature_count} recognizable file-signature indicator(s) in image LSB streams."))
+            points.append((level, f"Found {signature_count} recognizable file-signature indicator(s) in image LSB streams." + suffix))
         if string_count:
-            points.append(("REVIEW", f"Found {string_count} printable text sequence(s) in image LSB streams."))
+            points.append((level, f"Found {string_count} printable text sequence(s) in image LSB streams." + suffix))
         capacity = data.get("payload_capacity", {})
         if isinstance(capacity, dict):
             maximum_capacity = capacity.get("maximum_payload_bytes_for_example_filename")
@@ -236,22 +256,29 @@ def _review_points(data: dict[str, Any]) -> list[tuple[str, str]]:
             for warning in relationships.get("warnings", []):
                 points.append(("INFO", str(warning)))
         if isinstance(signal, dict):
-            forensic_counts = {"noise-floor windows": 0, "phase/reversal candidates": 0, "echo/repetition candidates": 0}
             channels = signal.get("channels", {})
-            if isinstance(channels, dict):
-                for channel in channels.values():
-                    forensic = channel.get("additional_forensics", {}) if isinstance(channel, dict) else {}
-                    noise = forensic.get("windowed_noise_floor", {}) if isinstance(forensic, dict) else {}
-                    phase = forensic.get("phase_discontinuities", {}) if isinstance(forensic, dict) else {}
-                    # Autocorrelation is a sibling of additional_forensics in
-                    # the channel report; it is not nested inside that object.
-                    auto = channel.get("autocorrelation", {}) if isinstance(channel, dict) else {}
-                    forensic_counts["noise-floor windows"] += len(noise.get("windows", [])) if isinstance(noise, dict) else 0
-                    forensic_counts["phase/reversal candidates"] += len(phase.get("possible_reversals", [])) if isinstance(phase, dict) else 0
-                    forensic_counts["echo/repetition candidates"] += len(auto.get("candidate_peaks", [])) if isinstance(auto, dict) else 0
-            available_counts = [f"{label}: {count}" for label, count in forensic_counts.items() if count]
-            if available_counts:
-                points.append(("INFO", "Windowed signal indicators — " + "; ".join(available_counts) + "."))
+            echoes: dict[float, list] = {}
+            segments: list[str] = []
+            reversals: list[str] = []
+            for name, channel in channels.items() if isinstance(channels, dict) else []:
+                if not isinstance(channel, dict):
+                    continue
+                for item in channel.get("autocorrelation", {}).get("echo_evidence", []):
+                    echoes.setdefault(round(float(item["lag_ms"]), 1), []).append((name, item))
+                forensic = channel.get("additional_forensics", {})
+                for item in forensic.get("windowed_noise_floor", {}).get("noisy_segments", []):
+                    segments.append(f"{item['start_seconds']:.2f}-{item['end_seconds']:.2f} s")
+                for item in forensic.get("phase_discontinuities", {}).get("possible_reversals", []):
+                    reversals.append(f"{float(item.get('boundary_seconds', 0)):.2f} s")
+            for _, hits in sorted(echoes.items(), key=lambda pair: -max(h[1]["normalized_peak"] for h in pair[1]))[:2]:
+                best = max(hits, key=lambda hit: hit[1]["normalized_peak"])[1]
+                first = min(h[1]["start_seconds"] for h in hits)
+                last = max(h[1]["end_seconds"] for h in hits)
+                points.append(("INFO", f"Possible echo or repetition: lag {best['lag_ms']:g} ms, seen between {first:.2f} and {last:.2f} s (peak {best['normalized_peak']:.2f}). Heuristic indicator, not proof."))
+            if segments:
+                points.append(("INFO", "Noise-like segment(s) that stand out from the recording: " + ", ".join(list(dict.fromkeys(segments))[:4]) + ". Heuristic indicator, not proof."))
+            if reversals:
+                points.append(("INFO", "Possible phase reversal near " + ", ".join(list(dict.fromkeys(reversals))[:4]) + ". Heuristic indicator, not proof."))
         if signal.get("analysis_truncated") if isinstance(signal, dict) else False:
             points.append(("INFO", "Signal analysis used a bounded sample; complete file metadata is still reported."))
 
@@ -262,13 +289,17 @@ def _review_points(data: dict[str, Any]) -> list[tuple[str, str]]:
         scan = video.get("lsb_scan", {}) if isinstance(video, dict) else {}
         markers = scan.get("marker_matches", []) if isinstance(scan, dict) else []
         if markers:
-            points.append(("REVIEW", f"Found {len(markers)} recognizable marker(s) in sampled video-frame LSB streams."))
+            points.append(("REVIEW", f"Found {len(markers)} recognizable marker(s) in analysed video-frame LSB streams."))
         audio = video.get("audio_stream", {}) if isinstance(video, dict) else {}
         if isinstance(audio, dict) and audio.get("present") is None:
             points.append(("INFO", "Audio-stream analysis was unavailable; video-frame analysis completed separately."))
         limits = video.get("analysis_limits", {}) if isinstance(video, dict) else {}
         if isinstance(limits, dict) and limits.get("frame_analysis_truncated"):
-            points.append(("INFO", "Frame analysis was bounded to the configured sample limit."))
+            points.append(("INFO", f"Frame analysis covered {video.get('frames_analysed', 0):,} frame(s); {video.get('frames_skipped', 0):,} were skipped by the analysis budget."))
+        if isinstance(audio, dict) and audio.get("analysis_truncated"):
+            points.append(("INFO", f"Only the first {audio.get('duration_analysed_seconds')} s of audio were analysed; the rest was skipped by the analysis budget."))
+        for item in (audio.get("signal_indicators", {}) if isinstance(audio, dict) else {}).get("windowed_noise_floor", {}).get("noisy_segments", [])[:2]:
+            points.append(("INFO", f"Noise-like audio segment at {item['start_seconds']:.2f}-{item['end_seconds']:.2f} s. Heuristic indicator, not proof."))
 
     elif fmt in {"txt", "pdf", "docx"}:
         document = data.get("document", {})
@@ -295,6 +326,7 @@ def _review_points(data: dict[str, Any]) -> list[tuple[str, str]]:
             ("white_text_operator_count", "white-text operator indicator(s)"),
             ("off_page_text_indicator_count", "off-page text indicator(s)"),
             ("javascript_action_count", "JavaScript action(s)"),
+            ("invisible_text_rendering_mode_count", "invisible-text operator(s) (PDF render mode 3; normal in OCR scans)"),
         ):
             value = int(document.get(key, 0) or 0) if isinstance(document, dict) else 0
             if value:
@@ -353,7 +385,8 @@ def _review_points(data: dict[str, Any]) -> list[tuple[str, str]]:
                     points.append(("INFO", f"Forensic image analysis completed for {len(analysed_images):,} embedded image(s)."))
                 skipped_images = [item for item in nested_images if isinstance(item, dict) and str(item.get("status", "")).startswith("skipped_")]
                 if skipped_images or document.get("nested_image_analysis_limited"):
-                    points.append(("INFO", f"Embedded image analysis was bounded; {len(skipped_images):,} image candidate(s) were skipped by limits."))
+                    total = len(skipped_images) + int(document.get("nested_image_skipped_count", 0) or 0)
+                    points.append(("INFO", f"Embedded image analysis was bounded; {total:,} image candidate(s) were skipped by limits."))
 
             attachment_details = document.get("attachment_details", [])
             if isinstance(attachment_details, list):
@@ -438,17 +471,21 @@ def _review_points(data: dict[str, Any]) -> list[tuple[str, str]]:
                 elif analysed_images:
                     points.append(("INFO", f"Forensic image analysis completed for {len(analysed_images):,} archive member image(s)."))
                 skipped_images = [item for item in nested_images if isinstance(item, dict) and str(item.get("status", "")).startswith("skipped_")]
-                if skipped_images or archive.get("nested_image_analysis_limited"):
-                    points.append(("INFO", f"Nested image analysis was bounded; {len(skipped_images):,} candidate(s) were skipped by limits."))
+                total = len(skipped_images) + int(archive.get("nested_image_skipped_count", 0) or 0)
+                if total:
+                    points.append(("INFO", f"Nested image analysis was bounded; {total:,} image(s) were not analysed (count limit {archive.get('nested_image_count_limit', 32)}, plus size limits)."))
             nested_findings = archive.get("nested_archive_findings", [])
             if isinstance(nested_findings, list):
                 skipped_nested = [item for item in nested_findings if isinstance(item, dict) and str(item.get("status", "")).startswith("skipped_")]
                 if skipped_nested:
-                    points.append(("INFO", f"Nested archive inspection skipped {len(skipped_nested):,} item(s) because a depth, member-size or aggregate-byte limit was reached."))
+                    total = sum(int(item.get("skipped_count", 1)) for item in skipped_nested)
+                    points.append(("INFO", f"Nested archive inspection skipped {total:,} item(s) because a depth, member-size or aggregate-byte limit was reached."))
+            inner = [item for item in archive.get("nested_archive_findings", []) if isinstance(item, dict) and item.get("status") == "inspected"]
+            if inner:
+                points.append(("INFO", f"Inspected {len(inner):,} nested archive(s)."))
             for key, label in (
                 ("suspicious_member_names", "suspicious archive member name(s)"),
                 ("duplicate_member_names", "duplicate archive member name(s)"),
-                ("nested_archive_findings", "nested archive finding(s)"),
                 ("future_timestamps", "future-dated member(s)"),
                 ("unusual_timestamps", "unusual member timestamp(s)"),
                 ("unclaimed_byte_ranges", "unclaimed byte range(s)"),
@@ -498,8 +535,12 @@ def _coverage_summary(data: dict[str, Any], review_points: list[tuple[str, str]]
     elif fmt == "zip":
         checks.extend(["archive structure", "member names and timestamps", "CRC and nested archive checks"])
     elif is_video:
-        checks.extend(["container and frame analysis", "sampled frame LSB inspection"])
         video = data.get("video", {})
+        if isinstance(video, dict) and video.get("frames_analysed") == 0:
+            checks.append("container analysis")
+            not_run.append("video frame LSB inspection (no frame fitted the analysis budget)")
+        else:
+            checks.extend(["container and frame analysis", "frame LSB inspection within budget"])
         if isinstance(video, dict) and video.get("audio_stream_present"):
             checks.append("video audio-stream checks")
         elif isinstance(video, dict):
@@ -628,7 +669,7 @@ def build_compact_summary(data: dict[str, Any]) -> dict[str, Any]:
                 ("Frames", _scalar(video.get("frame_count"))),
                 ("Video codec", _scalar(video.get("video_codec"))),
                 ("Audio stream", "Present" if video.get("audio_stream_present") else "Not detected"),
-                ("Frames sampled", _scalar(video.get("sampled_frame_count"))),
+                ("Frames analysed", _scalar(video.get("frames_analysed", video.get("sampled_frame_count")))),
                 ("Estimated payload capacity", _format_size(video.get("payload_capacity_estimate_bytes"))),
             ])
 

@@ -552,18 +552,18 @@ def test_report_reads_audio_autocorrelation_from_channel_root() -> None:
             "channels": {
                 "channel_1": {
                     "additional_forensics": {
-                        "windowed_noise_floor": {"windows": [{"start": 0.0}]},
+                        "windowed_noise_floor": {"noisy_segments": [{"start_seconds": 2.0, "end_seconds": 3.0}]},
                         "phase_discontinuities": {"possible_reversals": [{"boundary_seconds": 1.0}]},
                     },
-                    "autocorrelation": {"candidate_peaks": [{"lag_samples": 800}]},
+                    "autocorrelation": {"echo_evidence": [{"lag_ms": 100.0, "normalized_peak": 0.4, "start_seconds": 0.0, "end_seconds": 1.25}]},
                 }
             }
         },
     })
-    indicator = next(message for level, message in summary["review_points"] if "Windowed signal indicators" in message)
-    assert "noise-floor windows: 1" in indicator
-    assert "phase/reversal candidates: 1" in indicator
-    assert "echo/repetition candidates: 1" in indicator
+    text = " ".join(message for _, message in summary["review_points"])
+    assert "lag 100 ms" in text
+    assert "2.00-3.00 s" in text
+    assert "phase reversal near 1.00 s" in text
 
 
 def test_image_v4_uses_individual_channel_positions_and_round_trips(tmp_path: Path) -> None:

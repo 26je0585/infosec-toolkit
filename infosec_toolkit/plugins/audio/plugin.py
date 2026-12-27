@@ -7,7 +7,8 @@ from typing import Any
 
 import numpy as np
 
-from ...core.audio_forensics import AudioForensicsAnalyzer
+from ...core.audio_forensics import AudioForensicsAnalyzer, echo_evidence, noisy_segments
+from ...core.signature_scanner import find_stream_signature
 from ...core.audio_payload import AudioPayloadProcessor
 from ...core.payload_workflow import embed_with_processor, extract_with_processor
 from ...core.plugin_interface import BasePlugin
@@ -84,7 +85,7 @@ class AudioPlugin(BasePlugin):
         }
         matches: list[dict[str, Any]] = []
         for label, marker in signatures.items():
-            offset = packed.find(marker)
+            offset = find_stream_signature(packed, marker, label)
             if offset >= 0:
                 matches.append({"signature": label, "packed_byte_offset": offset})
         return {
@@ -146,11 +147,20 @@ class AudioPlugin(BasePlugin):
         best_peak: float | None = None
         best_lag: int | None = None
         best_time: float | None = None
+        evidence: list[dict[str, float]] = []
         candidates: list[dict[str, float]] = []
         for start in starts:
             segment = values[start:start + window_size]
             if segment.size < 64:
                 continue
+            hit = echo_evidence(segment, sample_rate_hz)
+            if hit is not None:
+                evidence.append({
+                    "lag_ms": hit[0],
+                    "normalized_peak": hit[1],
+                    "start_seconds": round(start / sample_rate_hz, 4),
+                    "end_seconds": round((start + segment.size) / sample_rate_hz, 4),
+                })
             segment = segment - float(np.mean(segment))
             if float(np.std(segment)) == 0:
                 continue
@@ -192,6 +202,7 @@ class AudioPlugin(BasePlugin):
             "window_start_seconds": round(best_time, 4) if best_time is not None else None,
             "window_count": len(starts),
             "candidate_peaks": candidates[:20],
+            "echo_evidence": evidence[:40],
             "note": "Autocorrelation finds repeated structure, including echoes and musical periodicity. A peak is an indicator, not proof of an echo or hidden data.",
         }
 
@@ -527,7 +538,11 @@ class AudioPlugin(BasePlugin):
         noise_windows: list[dict[str, Any]] = []
         phase_hits: list[dict[str, Any]] = []
         autocorrelation_candidates: list[dict[str, Any]] = []
+        echoes: list[dict[str, Any]] = []
         for start_frame, result in windows:
+            for item in result.get("autocorrelation", {}).get("echo_evidence", []):
+                offset = start_frame / sample_rate_hz
+                echoes.append({**item, "start_seconds": round(offset + item["start_seconds"], 4), "end_seconds": round(offset + item["end_seconds"], 4)})
             forensic = result.get("additional_forensics", {})
             noise = forensic.get("windowed_noise_floor", {}) if isinstance(forensic, dict) else {}
             for record in noise.get("windows", []) if isinstance(noise, dict) else []:
@@ -571,6 +586,7 @@ class AudioPlugin(BasePlugin):
                 "window_start_seconds": best.get("window_start_seconds"),
                 "window_count": sum(int(result.get("autocorrelation", {}).get("window_count", 0)) for _, result in windows),
                 "candidate_peaks": autocorrelation_candidates[:20],
+                "echo_evidence": echoes[:200],
                 "note": "Autocorrelation finds repeated structure, including echoes and musical periodicity. A peak is an indicator, not proof of an echo or hidden data.",
             }
         else:
@@ -618,6 +634,7 @@ class AudioPlugin(BasePlugin):
                     "window_count": len(noise_windows),
                     "tenth_percentile_rms_estimate": round(float(np.percentile(noise_rms, 10)), 3) if noise_rms else 0.0,
                     "windows": noise_windows[:500],
+                    "noisy_segments": noisy_segments(noise_windows),
                     "note": "A low-window RMS estimate is a relative noise-floor indicator, not a calibrated measurement.",
                 },
                 "phase_discontinuities": {

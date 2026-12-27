@@ -153,5 +153,6 @@ def test_animated_gif_reports_frame_count_and_first_frame_scope(tmp_path):
 
     assert result["frame_count"] == 2
     assert result["structure_analysis"]["frame_count"] == 2
-    assert any("first frame only" in warning for warning in result["structure_analysis"]["warnings"])
-    assert any("first frame only" in note for note in result["analysis_notes"])
+    frames = result["frame_analysis"]
+    assert frames["frames_analysed"] == frames["frames_total"] > 1
+    assert frames["frames_skipped"] == 0

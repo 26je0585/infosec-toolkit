@@ -831,12 +831,14 @@ class DocumentPlugin(BasePlugin):
             nested_image_analyses: list[dict[str, Any]] = []
             nested_image_bytes = 0
             nested_image_limit_reached = False
+            nested_image_skipped = 0
             for item in entries:
                 if item.is_dir() or not (item.filename.startswith("word/media/") or item.filename.startswith("word/embeddings/")):
                     continue
                 if len(nested_image_analyses) >= MAX_NESTED_IMAGE_COUNT:
                     nested_image_limit_reached = True
-                    break
+                    nested_image_skipped += 1
+                    continue
                 if item.file_size > MAX_NESTED_IMAGE_BYTES:
                     nested_image_analyses.append({
                         "member": item.filename[:500],
@@ -1023,6 +1025,7 @@ class DocumentPlugin(BasePlugin):
                 "image_count": image_count,
                 "nested_image_analyses": nested_image_analyses,
                 "nested_image_analysis_limited": nested_image_limit_reached,
+                "nested_image_skipped_count": nested_image_skipped,
                 "external_relationship_count": external_relationship_count,
                 "zip_member_count": len(entries),
                 "zip_members": [

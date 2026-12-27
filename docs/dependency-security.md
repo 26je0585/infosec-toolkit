@@ -6,7 +6,7 @@ Status checked: 27 December 2026.
 
 CVE-2026-137940 affects Pillow's `ImageMath` integer division and modulo operators for crafted mode-I image values. The vulnerable path is not part of the toolkit's implementation: the repository does not import `PIL.ImageMath` or call `ImageMath.eval`; it uses ordinary Pillow decoding/conversion APIs and NumPy for its pixel statistics.
 
-As of 27 December 2026, the upstream Pillow release notes list 13.1.0 as unreleased and PyPI lists 13.0.0 as the current stable release. Security advisories report no fixed Pillow release yet. The project therefore does not claim that a dependency version pin fixes this CVE, and does not pin to an unreleased version. The mitigation is to keep untrusted image inputs away from the ImageMath evaluation API (the project currently does not call it), keep Pillow updated through the first upstream fixed release, and rerun the full image test suite after that update.
+As checked on 27 December 2026, the package index used for this work offered no Pillow release newer than 13.0.0. Advisories name 13.1.0 as the fixed version, which was not yet available. No version pin is changed. The toolkit does not call the ImageMath evaluation API. Upgrade to 13.1.0 when it is published and rerun the image tests.
 
 References:
 

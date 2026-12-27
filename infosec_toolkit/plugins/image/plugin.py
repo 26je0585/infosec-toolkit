@@ -16,6 +16,8 @@ from ...core.image_capacity import ImageCapacityAnalyzer
 from ...core.file_detector import FileDetector
 from ...core.image_payload import ImagePayloadProcessor
 from ...core.payload_crypto import PayloadCrypto
+from ...core.media_containers import WALKERS, budget
+from ...core.signature_scanner import find_stream_signature
 from ...core.payload_workflow import embed_with_processor, extract_with_processor
 from ...core.plugin_interface import BasePlugin
 from ...core.safe_io import exclusive_binary_file
@@ -478,17 +480,19 @@ class ImagePlugin(BasePlugin):
         if len(data) < 4 or not data.startswith(b"\xff\xd8"):
             return {"valid_signature": False, "warnings": ["Invalid JPEG SOI marker."]}
         segments: list[dict[str, Any]] = []
-        position = 2
-        saw_scan = False
         warnings: list[str] = []
+        position = 2
+        end_of_image: int | None = None
+        # Inside scan data FF00 is a stuffed byte, FFD0-FFD7 are restart
+        # markers and runs of FF are fill: none of them ends the scan.
+        next_marker = re.compile(rb"\xff(?![\x00\xd0-\xd7\xff])")
         while position < len(data):
             if data[position] != 0xFF:
-                if saw_scan:
-                    position += 1
-                    continue
                 warnings.append("Unexpected byte outside JPEG marker segment.")
-                position += 1
-                continue
+                found = next_marker.search(data, position)
+                if found is None:
+                    break
+                position = found.start()
             while position < len(data) and data[position] == 0xFF:
                 position += 1
             if position >= len(data):
@@ -496,20 +500,9 @@ class ImagePlugin(BasePlugin):
             marker = data[position]
             position += 1
             if marker == 0xD9:
+                end_of_image = position
                 break
-            if marker == 0xDA:
-                saw_scan = True
-                if position + 2 > len(data):
-                    warnings.append("Truncated JPEG SOS segment.")
-                    break
-                length = int.from_bytes(data[position:position + 2], "big")
-                segments.append({"marker": "SOS", "offset_bytes": position - 2, "length_bytes": length})
-                if length < 2 or position + length > len(data):
-                    warnings.append("Invalid JPEG SOS segment length.")
-                    break
-                position += length
-                continue
-            if marker in {0x01, *range(0xD0, 0xD8)}:
+            if marker == 0x01 or 0xD0 <= marker <= 0xD7:
                 segments.append({"marker": f"0xFF{marker:02X}", "standalone": True})
                 continue
             if position + 2 > len(data):
@@ -519,54 +512,112 @@ class ImagePlugin(BasePlugin):
             if length < 2 or position + length > len(data):
                 warnings.append("JPEG segment extends beyond the readable file data.")
                 break
-            segments.append({"marker": f"0xFF{marker:02X}", "offset_bytes": position - 2, "length_bytes": length})
+            name = "SOS" if marker == 0xDA else f"0xFF{marker:02X}"
+            segments.append({"marker": name, "offset_bytes": position - 2, "length_bytes": length})
             position += length
+            if marker == 0xDA:
+                found = next_marker.search(data, position)
+                if found is None:
+                    break
+                position = found.start()
             if len(segments) >= 10_000:
                 warnings.append("JPEG segment count exceeded the inspection limit.")
                 break
-        eoi = data.rfind(b"\xff\xd9")
+        if end_of_image is None and not warnings:
+            warnings.append("JPEG end-of-image marker is missing; the file may be truncated.")
         if file_size > len(data):
             warnings.append("JPEG exceeds the bounded segment-inspection window.")
+        trailing = file_size - end_of_image if end_of_image is not None else None
         return {
             "valid_signature": True,
             "segment_count": len(segments),
             "segments": segments,
-            "eoi_found": eoi >= 0,
-            "trailing_bytes_after_eoi": max(0, file_size - (eoi + 2)) if eoi >= 0 else None,
-            "appended_data_detected": bool(eoi >= 0 and file_size > eoi + 2),
+            "eoi_found": end_of_image is not None,
+            "trailing_bytes_after_eoi": trailing,
+            "appended_data_detected": bool(trailing),
             "warnings": warnings,
-            "note": "JPEG segment inspection is bounded; entropy-coded image data is not fully decoded by this structural pass.",
+            "note": "Marker segments are walked; entropy-coded image data is not decoded by this structural pass.",
         }
 
     @staticmethod
     def _generic_image_structure(path: Path, image_format: str, image: Image.Image) -> dict[str, Any]:
-        """Return safe container facts for GIF/TIFF/WebP without claiming deep parsing."""
+        """Container facts for GIF/TIFF/WebP from a bounded structure walk."""
+        size = path.stat().st_size
+        method, walker = WALKERS[image_format]
+        walked = walker(path)
+        end = walked["logical_end"]
         result: dict[str, Any] = {
             "valid_signature": True,
             "container_format": image_format,
-            "file_size_bytes": path.stat().st_size,
+            "file_size_bytes": size,
             "frame_count": int(getattr(image, "n_frames", 1)),
             "metadata_fields": sorted(str(key) for key in image.info.keys()),
-            "deep_container_validation": "not implemented for this format",
-            "warnings": [],
+            "structure_check": method,
+            "logical_end_offset": end,
+            "warnings": list(walked["warnings"]),
         }
-        if image_format == "webp":
+        if end is not None:
             with path.open("rb") as stream:
-                header = stream.read(12)
-            if len(header) == 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
-                declared_size = int.from_bytes(header[4:8], "little") + 8
-                result["declared_container_size_bytes"] = declared_size
-                result["declared_size_matches"] = declared_size == path.stat().st_size
-                if declared_size < path.stat().st_size:
-                    result["appended_data_detected"] = True
-                    result["trailing_bytes"] = path.stat().st_size - declared_size
-                    result["warnings"].append("WebP RIFF size is smaller than the physical file; trailing data may be present.")
-                elif declared_size > path.stat().st_size:
-                    result["warnings"].append("WebP RIFF size exceeds the physical file; the container may be truncated.")
-        if result["frame_count"] > 1:
-            result["warnings"].append("Pixel and LSB metrics describe the first frame only; remaining frames are counted but not exhaustively scanned.")
-        result["note"] = "Basic format identification and decoded pixel/metadata analysis were performed. This is not a full GIF/TIFF/WebP chunk or directory forensic parser."
+                stream.seek(end)
+                tail = False
+                while block := stream.read(64 * 1024):
+                    if block.strip(b"\x00\t\n\r\x0c "):
+                        tail = True
+                        break
+            result["appended_data_detected"] = tail
+            result["trailing_bytes"] = size - end if tail else 0
+        result["note"] = "Block/directory boundaries are checked; compressed image data is validated only by decoding."
         return result
+
+    def _frame_analysis(self, image: Image.Image, frames: int) -> dict[str, Any]:
+        """Analyse each frame within a frame-count and total-pixel budget."""
+        frame_limit = budget("INFOSEC_MAX_IMAGE_FRAMES", 64, 1000)
+        pixel_limit = budget("INFOSEC_MAX_IMAGE_FRAME_PIXELS", 100_000_000, 1_000_000_000)
+        records: list[dict[str, Any]] = []
+        used = 0
+        for index in range(min(frames, frame_limit)):
+            try:
+                image.seek(index)
+                used += image.width * image.height
+                if used > pixel_limit:
+                    break
+                frame = image.convert("RGBA" if "A" in image.getbands() or "transparency" in image.info else "RGB")
+                scan = self._lsb_stream_scan(frame)
+                channels = {}
+                for name in frame.getbands():
+                    full = self._channel_analysis(frame.getchannel(name))
+                    channels[name] = {
+                        "mean": full["mean"],
+                        "entropy_bits": full["entropy_bits"],
+                        "lsb_one_percentage": full["lsb_analysis"]["one_percentage"],
+                        "lsb_pair_p_value": full["lsb_pair_chi_square"]["p_value"],
+                    }
+            except (EOFError, OSError, ValueError):
+                break
+            hits: set[str] = set()
+            pending: list[Any] = [scan]
+            while pending:
+                value = pending.pop()
+                if isinstance(value, dict):
+                    hits.update(item["type"] for item in value.get("embedded_signatures", []))
+                    pending.extend(value.values())
+            records.append({
+                "frame_number": index + 1,
+                "width": frame.width,
+                "height": frame.height,
+                "channels": channels,
+                "lsb_signature_types": sorted(hits),
+                "protected_payload_locator": None,
+            })
+        image.seek(0)
+        return {
+            "frames_total": frames,
+            "frames_analysed": len(records),
+            "frames_skipped": frames - len(records),
+            "frame_limit": frame_limit,
+            "pixel_limit": pixel_limit,
+            "frames": records,
+        }
 
     @staticmethod
     def _lsb_stream_scan(image: Image.Image) -> dict[str, Any]:
@@ -596,7 +647,7 @@ class ImagePlugin(BasePlugin):
             found = [
                 {"type": label, "offset_bytes": offset}
                 for label, signature in signatures_map
-                if (offset := packed.find(signature)) >= 0
+                if (offset := find_stream_signature(packed, signature, label)) >= 0
             ]
             return {
                 "scanned_channel_values": int(bounded.size),
@@ -730,8 +781,15 @@ class ImagePlugin(BasePlugin):
                     else self._generic_image_structure(carrier_path, image_format, image)
                 )
                 frames = int(getattr(image, "n_frames", 1))
+                locator = None
+                if image_format in {"png", "bmp"}:
+                    rgb = np.asarray(analysis_image.convert("RGB"), dtype=np.uint8).reshape(-1)
+                    locator = ImagePayloadProcessor.locate_protected_payload(rgb)
+                frame_analysis = self._frame_analysis(image, frames) if frames > 1 else None
                 report = {
                     "file_name": carrier_path.name,
+                    "protected_payload_locator": locator,
+                    "frame_analysis": frame_analysis,
                     "format": image_format,
                     "file_size_bytes": carrier_path.stat().st_size,
                     "file_size_kib": round(carrier_path.stat().st_size / 1024, 3),
@@ -760,8 +818,8 @@ class ImagePlugin(BasePlugin):
                         "LSB and bit-plane statistics are screening indicators, not proof of concealed data.",
                         "Exact unique-color counting is skipped above the configured pixel threshold to control memory use.",
                         "GPS and camera-specific metadata are reported only when Pillow exposes them in a decoded form.",
-                        *(["Animated/multi-page image pixel and LSB metrics cover the first frame only."] if frames > 1 else []),
-                        *(["GIF/TIFF/WebP support is read-only; deep container-specific validation and payload embedding are not provided."] if image_format in {"gif", "tiff", "webp"} else []),
+                        *([f"Frame analysis covered {frame_analysis['frames_analysed']} of {frames} frames; {frame_analysis['frames_skipped']} skipped by the frame/pixel budget. Histograms and bit planes above describe frame 1."] if frame_analysis else []),
+                        *(["GIF/TIFF/WebP support is read-only; structure checks cover block/directory boundaries, and payload embedding is not provided."] if image_format in {"gif", "tiff", "webp"} else []),
                     ],
                 }
                 return report
