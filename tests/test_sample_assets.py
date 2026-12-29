@@ -10,8 +10,8 @@ from infosec_toolkit.core.payload_crypto import PayloadCrypto
 
 def test_shipped_wav_sample_has_encrypted_demo_capacity_and_info_metadata():
     project_root = Path(__file__).resolve().parents[1]
-    carrier = project_root / "samples" / "carriers" / "sample.wav"
-    payload = project_root / "samples" / "payloads" / "secret_message.txt"
+    carrier = project_root / "samples" / "embedding" / "carriers" / "sample.wav"
+    payload = project_root / "samples" / "embedding" / "payloads" / "secret_message.txt"
     package_size = PayloadCodec.required_size(payload.name, payload.stat().st_size)
     # Account for AES-GCM tag, envelope header/salt/nonce and outer package filename/header.
     encrypted_envelope_size = package_size + PayloadCrypto.BOOTSTRAP_SIZE + PayloadCrypto.TAG_SIZE
@@ -27,7 +27,7 @@ def test_shipped_zip_sample_supports_archive_analysis():
     from infosec_toolkit.plugins.archive.plugin import ZipArchivePlugin
 
     project_root = Path(__file__).resolve().parents[1]
-    carrier = project_root / "samples" / "carriers" / "sample.zip"
+    carrier = project_root / "samples" / "embedding" / "carriers" / "sample.zip"
     report = ZipArchivePlugin().analyze(carrier)
     assert report["archive"]["member_count"] >= 2
     assert report["archive"]["nested_archive_findings"]
@@ -39,7 +39,7 @@ def test_shipped_video_sample_supports_analysis():
     from infosec_toolkit.plugins.video.plugin import VideoPlugin
 
     project_root = Path(__file__).resolve().parents[1]
-    carrier = project_root / "samples" / "carriers" / "sample.mkv"
+    carrier = project_root / "samples" / "embedding" / "carriers" / "sample.mkv"
     report = VideoPlugin().analyze(carrier)
     assert report["video"]["frame_count"] > 0
     assert report["video"]["audio_stream_present"] is True

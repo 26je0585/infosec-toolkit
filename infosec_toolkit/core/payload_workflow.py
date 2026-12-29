@@ -9,14 +9,43 @@ from .payload_crypto import PayloadCrypto, PasswordRequiredError
 from .safe_io import exclusive_binary_file
 
 
-def _write_recovered_file(filename: str, payload: bytes, output_dir: Path) -> Path:
-    PayloadCodec._validate_filename(filename)
+def _write_recovered_file(
+    filename: str,
+    payload: bytes,
+    output_dir: Path,
+    output_name: str | None = None,
+) -> Path:
+    """Write recovered bytes without overwriting an existing file.
+
+    By default, preserve the embedded filename. If it already exists, add a
+    numbered suffix such as `` (2)``. An explicitly requested output name is
+    honoured exactly and an existing target is rejected.
+    """
+    selected_name = output_name if output_name is not None else filename
+    PayloadCodec._validate_filename(selected_name)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    output_path = output_dir / filename
-    with exclusive_binary_file(output_path) as stream:
-        stream.write(payload)
-    return output_path
+
+    if output_name is not None:
+        output_path = output_dir / selected_name
+        with exclusive_binary_file(output_path) as stream:
+            stream.write(payload)
+        return output_path
+
+    original = Path(selected_name)
+    suffix = original.suffix
+    stem = selected_name[:-len(suffix)] if suffix else selected_name
+    for number in range(1, 10_001):
+        candidate_name = selected_name if number == 1 else f"{stem} ({number}){suffix}"
+        PayloadCodec._validate_filename(candidate_name)
+        output_path = output_dir / candidate_name
+        try:
+            with exclusive_binary_file(output_path) as stream:
+                stream.write(payload)
+            return output_path
+        except FileExistsError:
+            continue
+    raise FileExistsError("Could not find an unused recovered filename after 10,000 attempts.")
 
 
 def embed_with_processor(
@@ -73,8 +102,9 @@ def extract_with_processor(
     *,
     keyed_image_placement: bool = False,
     require_encrypted: bool = False,
+    output_name: str | None = None,
 ) -> Path:
-    """Extract through a plugin, then decrypt and restore the original file."""
+    """Extract, optionally decrypt, and safely restore the payload file."""
     carrier_path = Path(carrier_path)
     output_dir = Path(output_dir)
 
@@ -111,6 +141,7 @@ def extract_with_processor(
                 recovered["filename"],
                 recovered["payload"],
                 output_dir,
+                output_name=output_name,
             )
 
         if require_encrypted:
@@ -124,4 +155,5 @@ def extract_with_processor(
             recovered["filename"],
             recovered["payload"],
             output_dir,
+            output_name=output_name,
         )

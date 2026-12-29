@@ -1067,6 +1067,7 @@ class DocumentPlugin(BasePlugin):
         output_dir: Path,
         password: str | None = None,
         require_encrypted: bool = False,
+        output_name: str | None = None,
     ) -> Path:
         detected_format = FileDetector().detect(Path(carrier_path))
         if detected_format == "txt":
@@ -1074,8 +1075,10 @@ class DocumentPlugin(BasePlugin):
             return extract_with_processor(
                 TextPayloadProcessor, carrier_path, output_dir, password,
                 require_encrypted=require_encrypted,
+                output_name=output_name,
             )
         return extract_with_processor(
             DocumentPayloadProcessor, carrier_path, output_dir, password,
             require_encrypted=require_encrypted,
+            output_name=output_name,
         )

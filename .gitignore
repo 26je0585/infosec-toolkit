@@ -14,6 +14,7 @@ venv/
 env/
 
 # Generated reports and outputs
+manual/
 outputs/**
 !outputs/.gitkeep
 reports/**

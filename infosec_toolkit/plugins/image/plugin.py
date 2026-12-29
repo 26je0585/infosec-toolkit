@@ -859,7 +859,7 @@ class ImagePlugin(BasePlugin):
             envelope_version=PayloadCrypto.IMAGE_VERSION,
         )
 
-    def extract(self, carrier_path: Path, output_dir: Path, password: str | None = None, require_encrypted: bool = False) -> Path:
+    def extract(self, carrier_path: Path, output_dir: Path, password: str | None = None, require_encrypted: bool = False, output_name: str | None = None) -> Path:
         return extract_with_processor(
             ImagePayloadProcessor,
             carrier_path,
@@ -867,4 +867,5 @@ class ImagePlugin(BasePlugin):
             password,
             keyed_image_placement=True,
             require_encrypted=require_encrypted,
+            output_name=output_name,
         )

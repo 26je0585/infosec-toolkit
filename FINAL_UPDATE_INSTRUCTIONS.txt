@@ -1,0 +1,56 @@
+INFOSEC TOOLKIT — FINAL UPDATE
+
+This archive is a full project overlay. It includes the sample-folder reorganisation,
+extraction workflow (recovered payloads and carrier copies in separate folders),
+report-output behaviour, README/docs updates, and the final cross-platform/test fixes.
+
+APPLY (Ubuntu / WSL)
+
+1. Open the repository root:
+   cd /mnt/c/Users/hp/vsfiles/infosec-toolkit
+
+2. Check for local changes before extracting:
+   git status --short
+
+   Preserve or commit any local changes you still need. Do not run `git restore .`
+   as a generic cleanup command; it discards uncommitted tracked-file changes.
+
+3. Extract this ZIP from Windows Downloads into the repository root:
+   unzip -o /mnt/c/Users/hp/Downloads/infosec-toolkit-final-update.zip -d .
+
+   The archive does not contain .git, .venv, virtual-environment folders, Python
+   caches, or generated output folders. It does include the full project source,
+   tests, docs, and sample files.
+
+4. Check syntax and whitespace:
+   python -m compileall -q infosec_toolkit tests
+   git diff --check
+
+5. Run the focused regression tests for the update:
+   python -m pytest -q tests/test_cli.py tests/test_sample_assets.py tests/test_payload_processor.py tests/test_payload_plugins.py tests/test_safety_io.py tests/test_file_detector.py tests/test_plugin_manager.py
+
+6. Run the complete suite:
+   python -m pytest -q
+
+7. Review and commit:
+   git status --short
+   git diff --stat
+   git add -A
+   git diff --cached --stat
+   git commit -m "fix: finalise extraction workflow and cross-platform validation"
+   git push origin main
+
+ROLLBACK (only if you deliberately want to discard this update before committing)
+
+Use `git restore -- <specific changed paths>` only for the exact files you want to
+revert, and only after checking `git status` and `git diff`. Avoid `git restore .`.
+
+VALIDATION NOTE
+
+The targeted regression tests in the preparation environment passed (49 passed).
+The complete test suite did not finish within the preparation environment's timeout.
+GitHub Actions on the previous commit showed Ubuntu 341 passed; Windows 340 passed
+and one failed only because the test compared POSIX slash paths with Windows
+backslash output. This archive normalises those separators in the test. Push this
+update and confirm the new Windows and Ubuntu workflow runs before claiming the
+cross-platform suite is fully green.

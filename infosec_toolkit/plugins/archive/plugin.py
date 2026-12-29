@@ -625,5 +625,5 @@ class ZipArchivePlugin(BasePlugin):
     def embed(self, carrier_path: Path, payload_path: Path, output_path: Path, password: str | None = None) -> Path:
         return embed_with_processor(ZipPayloadProcessor, carrier_path, payload_path, output_path, password)
 
-    def extract(self, carrier_path: Path, output_dir: Path, password: str | None = None, require_encrypted: bool = False) -> Path:
-        return extract_with_processor(ZipPayloadProcessor, carrier_path, output_dir, password, require_encrypted=require_encrypted)
+    def extract(self, carrier_path: Path, output_dir: Path, password: str | None = None, require_encrypted: bool = False, output_name: str | None = None) -> Path:
+        return extract_with_processor(ZipPayloadProcessor, carrier_path, output_dir, password, require_encrypted=require_encrypted, output_name=output_name)

@@ -53,6 +53,7 @@ class PayloadProcessor:
         output_dir: Path,
         password: str | None = None,
         require_encrypted: bool = False,
+        output_name: str | None = None,
     ) -> Path:
         plugin = cls._get_plugin(Path(carrier_path))
         extract_method = plugin.extract
@@ -68,4 +69,12 @@ class PayloadProcessor:
         kwargs = {"password": password}
         if supports_encryption_policy:
             kwargs["require_encrypted"] = require_encrypted
+        supports_output_name = (
+            "output_name" in parameters
+            or any(item.kind is Parameter.VAR_KEYWORD for item in parameters.values())
+        )
+        if supports_output_name and output_name is not None:
+            kwargs["output_name"] = output_name
+        elif output_name is not None:
+            raise ValueError(f"Plugin {plugin.name} does not support custom recovered filenames.")
         return extract_method(Path(carrier_path), Path(output_dir), **kwargs)

@@ -642,11 +642,12 @@ class VideoPlugin(BasePlugin):
             keyed_image_placement=True,
         )
 
-    def extract(self, carrier_path: Path, output_dir: Path, password: str | None = None, require_encrypted: bool = False) -> Path:
+    def extract(self, carrier_path: Path, output_dir: Path, password: str | None = None, require_encrypted: bool = False, output_name: str | None = None) -> Path:
         extracted = extract_with_processor(
             VideoFrameProcessor, carrier_path, output_dir, password,
             keyed_image_placement=True,
             require_encrypted=require_encrypted,
+            output_name=output_name,
         )
         return extracted
 

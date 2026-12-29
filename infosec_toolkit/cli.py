@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import logging
+import shutil
 import sys
 from getpass import getpass
 from pathlib import Path
@@ -36,7 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
     analyze.add_argument("--lsb-bit-order", choices=("both", "msb", "lsb"), default="both", help="Packing order for exported LSB candidate byte streams.")
     analyze.add_argument("--spectrogram", type=Path, metavar="PNG", help="Export a WAV spectrogram image to PNG.")
     analyze.add_argument("--video-frames", type=Path, metavar="DIR", help="Export up to 12 evenly spaced video frames as PNGs.")
-    analyze.add_argument("--full-report", action="store_true", help="Print all scalar technical fields instead of the compact human summary.")
+    analyze.add_argument("--full-report", action="store_true", help="Print the detailed report in the terminal, even when saving a report file.")
 
     embed = commands.add_parser("embed", help="Embed a payload in any supported carrier.")
     embed.add_argument("carrier", type=Path, help="Carrier: PNG, BMP, WAV, TXT/MD/CSV/JSON, PDF, DOCX, ZIP or supported video.")
@@ -46,7 +47,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     extract = commands.add_parser("extract", help="Extract an embedded payload.")
     extract.add_argument("carrier", type=Path, help="Carrier file containing the payload.")
-    extract.add_argument("--output-dir", "-d", type=Path, default=Path("outputs/recovered"), help="Directory for the recovered file.")
+    extract.add_argument("--output-dir", "-d", type=Path, default=Path("outputs/extracted"), help="Directory for recovered files (default: outputs/extracted).")
+    extract.add_argument("--output-name", type=str, help="Optional recovered filename; must be a simple filename, not a path.")
+    extract.add_argument("--carrier-dir", type=Path, default=Path("outputs/carriers"), help="Directory for a separate copy of the input carrier (default: outputs/carriers).")
     extract.add_argument("--require-encrypted", action="store_true", help="Refuse an unencrypted payload instead of silently accepting it.")
 
     video_check = commands.add_parser("verify-video", help="Compare payload recovery before and after a video re-encode.")
@@ -134,11 +137,13 @@ def _run_analysis(args: argparse.Namespace) -> dict[str, Any]:
             lambda: ExifToolAnalyzer().analyze(args.file),
         )
 
-    print()
-    if getattr(args, "full_report", False):
-        print(render_full_report(findings, title=f"{detected_format.upper()} FULL FORENSIC REPORT"))
-    else:
-        print_compact_report(findings, title=f"{detected_format.upper()} FORENSIC ANALYSIS")
+    show_report_in_terminal = getattr(args, "full_report", False) or not (args.report or args.text_report)
+    if show_report_in_terminal:
+        print()
+        if getattr(args, "full_report", False):
+            print(render_full_report(findings, title=f"{detected_format.upper()} FULL FORENSIC REPORT"))
+        else:
+            print_compact_report(findings, title=f"{detected_format.upper()} FORENSIC ANALYSIS")
 
     if args.report:
         write_json_report(findings, args.report)
@@ -182,12 +187,63 @@ def _run_embedding(args: argparse.Namespace) -> Path:
     return output_path
 
 
+def _copy_carrier_without_overwrite(carrier_path: Path, carrier_dir: Path) -> Path:
+    """Copy the input carrier to a separate directory without overwriting.
+
+    A numbered suffix is used when a carrier with the same filename already
+    exists. The copy is a single file; directory trees are never merged.
+    """
+    carrier_path = Path(carrier_path)
+    carrier_dir = Path(carrier_dir)
+    if not carrier_path.is_file():
+        raise FileNotFoundError(f"Carrier file not found: {carrier_path}")
+
+    carrier_dir.mkdir(parents=True, exist_ok=True)
+    original_name = carrier_path.name
+    original = Path(original_name)
+    suffix = original.suffix
+    stem = original_name[:-len(suffix)] if suffix else original_name
+
+    for number in range(1, 10_001):
+        candidate_name = original_name if number == 1 else f"{stem} ({number}){suffix}"
+        target = carrier_dir / candidate_name
+        try:
+            with carrier_path.open("rb") as source, target.open("xb") as destination:
+                shutil.copyfileobj(source, destination)
+            return target
+        except FileExistsError:
+            continue
+        except Exception:
+            # Remove only the partial file created by this call.
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    raise FileExistsError("Could not find an unused carrier filename after 10,000 attempts.")
+
+
 def _run_extraction(args: argparse.Namespace) -> Path:
+    carrier_dir = Path(getattr(args, "carrier_dir", Path("outputs/carriers")))
+    recovered_dir = Path(args.output_dir)
+    resolved_carrier_dir = carrier_dir.resolve()
+    resolved_recovered_dir = recovered_dir.resolve()
+    if (
+        resolved_carrier_dir == resolved_recovered_dir
+        or resolved_carrier_dir in resolved_recovered_dir.parents
+        or resolved_recovered_dir in resolved_carrier_dir.parents
+    ):
+        raise ValueError(
+            "Carrier copies and recovered payloads must use separate, non-overlapping directories."
+        )
+
     try:
         recovered_path = PayloadProcessor.extract(
             args.carrier,
-            args.output_dir,
+            recovered_dir,
             require_encrypted=getattr(args, "require_encrypted", False),
+            output_name=getattr(args, "output_name", None),
         )
     except PasswordRequiredError:
         if not sys.stdin.isatty():
@@ -197,13 +253,17 @@ def _run_extraction(args: argparse.Namespace) -> Path:
             raise ValueError("A password is required to extract this payload.")
         recovered_path = PayloadProcessor.extract(
             args.carrier,
-            args.output_dir,
+            recovered_dir,
             password=password,
             require_encrypted=getattr(args, "require_encrypted", False),
+            output_name=getattr(args, "output_name", None),
         )
+
+    carrier_copy = _copy_carrier_without_overwrite(args.carrier, carrier_dir)
     for warning in PayloadProcessor.last_discovery_warnings:
         print(f"Plugin warning: {sanitize_terminal_text(warning)}", file=sys.stderr)
     print("\nExtraction successful!")
+    print(f"Carrier copy: {sanitize_terminal_text(carrier_copy)}")
     print(f"Recovered file: {sanitize_terminal_text(recovered_path)}")
     print(f"Saved directory: {sanitize_terminal_text(recovered_path.parent)}")
     print(f"Recovered size: {recovered_path.stat().st_size:,} bytes")
@@ -334,9 +394,16 @@ def _interactive_menu() -> int:
                 _run_embedding(args)
             elif choice == "3":
                 carrier = Path(input("Carrier file: ").strip().strip('"'))
-                output_dir_raw = input("Output directory [outputs/recovered]: ").strip().strip('"')
+                output_dir_raw = input("Output directory [outputs/extracted]: ").strip().strip('"')
+                output_name_raw = input("Recovered filename (Enter to keep embedded name): ").strip().strip('"')
                 require_encrypted = input("Require password-protected payload? [y/N]: ").strip().lower() in {"y", "yes"}
-                args = argparse.Namespace(carrier=carrier, output_dir=Path(output_dir_raw) if output_dir_raw else Path("outputs/recovered"), require_encrypted=require_encrypted)
+                args = argparse.Namespace(
+                    carrier=carrier,
+                    output_dir=Path(output_dir_raw) if output_dir_raw else Path("outputs/extracted"),
+                    output_name=output_name_raw or None,
+                    carrier_dir=Path("outputs/carriers"),
+                    require_encrypted=require_encrypted,
+                )
                 _run_extraction(args)
             elif choice == "4":
                 manager = PluginManager()

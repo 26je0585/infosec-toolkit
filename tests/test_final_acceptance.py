@@ -245,12 +245,13 @@ def test_unified_cli_prompts_for_password_and_recovers_image_payload(tmp_path, m
         "embed", str(carrier), str(payload),
         "--output", str(encrypted_carrier), "--encrypt",
     ])
-    recovered = cli.main([
+    cli.main([
         "extract", str(encrypted_carrier),
         "--output-dir", str(tmp_path / "recovered"),
+        "--output-name", "renamed-secret.txt",
     ])
 
-    recovered_file = tmp_path / "recovered" / "secret.txt"
+    recovered_file = tmp_path / "recovered" / "renamed-secret.txt"
     assert recovered_file.read_text(encoding="utf-8") == "CLI protected sample"
     assert "Password-protected" not in capsys.readouterr().err
 

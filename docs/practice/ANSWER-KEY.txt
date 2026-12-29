@@ -1,0 +1,30 @@
+Password for 02 and 05: Test@1234
+Results below were observed on toolkit commit 2eb18a1. Do not show this file during a blind demo.
+
+EXTRACT (toolkit recovered the flag)
+01 png LSB            FLAG{png_lsb_01}
+02 png encrypted      FLAG{png_locked_02}
+03 bmp LSB            FLAG{bmp_lsb_03}
+04 audio LSB          FLAG{audio_lsb_04} + secret meeting message
+05 audio encrypted    FLAG{audio_locked_05}
+06 pdf attachment     FLAG{pdf_attach_06}
+07 text zero-width    FLAG{zero_width_07}
+08 docx payload       FLAG{docx_08}
+09 zip payload        FLAG{zip_09}
+10 video payload      FLAG{video_10}
+
+ANALYZE                                  Flag               What the toolkit showed
+11 png metadata                          png_metadata_11    flag in JSON report
+12 jpeg data after end                   jpeg_tail_12       detects appended data, no flag text
+13 png raw LSB                           raw_lsb_13         flag in JSON report
+14 wav comment                           wav_comment_14     flag in JSON report, no review warning
+15 wav spectrogram                       SPEC15             read it in the --spectrogram image
+16 pdf white / tiny / invisible text     pdf_white_16, pdf_tiny_16b, pdf_invisible_16c
+                                                            all three detected, no flag text
+17 text trailing spaces/tabs             ws_17              detected, not decoded (space=0, tab=1)
+18 text homoglyph and hidden characters  none               mixed script and unusual whitespace detected
+19 docx white and hidden text            docx_white_19, docx_hidden_19b
+                                                            both kinds detected, no flag text
+20 zip with PNG named .txt               none               PNG signature detected
+
+Note: The repository ships only the extraction, embedding and analysis sample groups; it does not include a separate clean-baseline sample folder.

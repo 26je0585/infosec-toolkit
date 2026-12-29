@@ -53,7 +53,7 @@ Normal analysis prints a short report with:
 2. A concise review-point list (indicators, warnings and analysis limits).
 3. A reminder that indicators require human interpretation.
 
-It does **not** print full histograms, raw sample arrays, page text, or large per-frame structures. Save `--report report.json` for every structured finding, `--text-report report.txt` for a readable file, or use `--full-report` for a verbose terminal view.
+It does **not** print full histograms, raw sample arrays, page text, or large per-frame structures. Save `--report report.json` for structured findings or `--text-report report.txt` for a readable file. When either report file is requested, the report body is not repeated in the terminal; only the detection/plugin summary and save confirmations are shown. Add `--full-report` to explicitly print the detailed report as well.
 
 ## Payload formats and protection
 
@@ -119,18 +119,18 @@ infosec-toolkit --help
 ### Analyse a photo, audio file, document or archive
 
 ```powershell
-python -m infosec_toolkit analyze samples/carriers/sample.png --no-exiftool
-python -m infosec_toolkit analyze samples/carriers/sample.wav --no-exiftool
-python -m infosec_toolkit analyze samples/carriers/sample.pdf --no-exiftool
-python -m infosec_toolkit analyze samples/carriers/sample.docx --no-exiftool
-python -m infosec_toolkit analyze samples/carriers/sample.zip --no-exiftool
-python -m infosec_toolkit analyze samples/carriers/sample.mkv --no-exiftool --video-frames outputs/sample-video-frames
+python -m infosec_toolkit analyze samples/embedding/carriers/sample.png --no-exiftool
+python -m infosec_toolkit analyze samples/embedding/carriers/sample.wav --no-exiftool
+python -m infosec_toolkit analyze samples/embedding/carriers/sample.pdf --no-exiftool
+python -m infosec_toolkit analyze samples/embedding/carriers/sample.docx --no-exiftool
+python -m infosec_toolkit analyze samples/embedding/carriers/sample.zip --no-exiftool
+python -m infosec_toolkit analyze samples/embedding/carriers/sample.mkv --no-exiftool --video-frames outputs/sample-video-frames
 ```
 
 A file can also be analysed using the original shorthand:
 
 ```powershell
-python -m infosec_toolkit samples/carriers/sample.png
+python -m infosec_toolkit samples/embedding/carriers/sample.png
 ```
 
 ### Export deeper image/audio/video views
@@ -139,7 +139,7 @@ python -m infosec_toolkit samples/carriers/sample.png
 python -m infosec_toolkit analyze photo.png --bit-planes outputs/bit-planes --include-alpha-plane
 python -m infosec_toolkit analyze photo.png --lsb-views outputs/lsb-views --include-alpha-plane
 python -m infosec_toolkit analyze recording.wav --spectrogram outputs/recording-spectrum.png
-python -m infosec_toolkit analyze samples/carriers/sample.mkv --video-frames outputs/video-frames
+python -m infosec_toolkit analyze samples/embedding/carriers/sample.mkv --video-frames outputs/video-frames
 ```
 
 ### Save complete findings
@@ -152,12 +152,23 @@ python -m infosec_toolkit analyze photo.png --full-report
 ### Embed and extract
 
 ```powershell
-python -m infosec_toolkit embed samples/carriers/sample.png samples/payloads/secret_message.txt --output outputs/embedded.png
-python -m infosec_toolkit embed samples/carriers/sample.png samples/payloads/secret_message.txt --output outputs/embedded-protected.png --encrypt
-python -m infosec_toolkit extract outputs/embedded-protected.png --output-dir outputs/recovered --require-encrypted
+python -m infosec_toolkit embed samples/embedding/carriers/sample.png samples/embedding/payloads/secret_message.txt --output outputs/embedded.png
+python -m infosec_toolkit embed samples/embedding/carriers/sample.png samples/embedding/payloads/secret_message.txt --output outputs/embedded-protected.png --encrypt
+python -m infosec_toolkit extract outputs/embedded-protected.png --output-dir outputs/extracted --carrier-dir outputs/carriers --require-encrypted
+
+# Optional: choose a recovered filename
+python -m infosec_toolkit extract outputs/embedded-protected.png --output-dir outputs/extracted --carrier-dir outputs/carriers --output-name participant-copy.txt --require-encrypted
 ```
 
-The password is requested through hidden terminal input. Use a new output path; existing files are not overwritten. The prompt refuses non-interactive stdin to avoid accidentally echoing a password.
+A successful extraction keeps the recovered file and the input carrier copy separate:
+
+```text
+outputs/
+├── extracted/   # recovered secret message/files
+└── carriers/    # byte-for-byte copies of the carrier files used for extraction
+```
+
+The password is requested through hidden terminal input. Use a new output carrier path; existing carrier files are never overwritten. Extraction restores the embedded filename in `outputs/extracted` by default and also saves a separate byte-for-byte copy of the input carrier in `outputs/carriers`. The carrier copy and recovered payload always go into separate directories; the source carrier is never moved or modified. If either filename already exists, a numbered suffix such as `secret (2).txt` or `carrier (2).png` is chosen instead of overwriting it. Use `--output-name recovered-copy.txt` to choose a recovered filename explicitly; it must be a simple filename (not a path), and an existing target is never overwritten. Use `--carrier-dir DIR` to choose a different directory for carrier copies. Only the carrier file itself is copied—no directory trees are merged. The prompt refuses non-interactive stdin to avoid accidentally echoing a password.
 
 ### Compare video after re-encoding
 
@@ -187,6 +198,7 @@ infosec-toolkit/
 ├── .github/workflows/tests.yml
 ├── .gitignore
 ├── scripts/
+│   ├── apply_sample_layout_update.sh
 │   └── remove-committed-local-venv.ps1
 ├── infosec_toolkit/
 │   ├── cli.py
@@ -200,9 +212,16 @@ infosec-toolkit/
 │       └── video/
 ├── tests/
 ├── samples/
-│   ├── carriers/
-│   └── payloads/
+│   ├── extraction/            # Practice exercises 01–10
+│   ├── embedding/
+│   │   ├── carriers/          # Original carrier files for embedding demos
+│   │   └── payloads/          # Payload files for embedding demos
+│   └── analysis/              # Practice exercises 11–20
 └── docs/
+    ├── practice/
+    │   ├── SOLUTIONS.md
+    │   ├── ANSWER-KEY.txt
+    │   └── README.md
     ├── architecture.md
     ├── algorithms.md
     ├── demonstration.md

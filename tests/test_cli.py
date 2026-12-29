@@ -100,8 +100,10 @@ def test_cli_embedding_and_extraction_round_trip(
     main([
         "extract",
         str(embedded_image),
-        "--output",
+        "--output-dir",
         str(recovered_dir),
+        "--carrier-dir",
+        str(tmp_path / "carrier-copies"),
     ])
 
     recovered_file = recovered_dir / "secret.txt"
@@ -150,3 +152,144 @@ def test_menu_includes_video_verification_and_detailed_mode(monkeypatch, capsys)
     output = capsys.readouterr().out
     assert "Verify video re-encoding" in output
     assert "Exit" in output
+
+
+
+def test_analysis_saved_report_suppresses_terminal_report_body(tmp_path, capsys):
+    carrier = create_test_image(tmp_path / "saved-report.png")
+    report = tmp_path / "saved-report.json"
+    text_report = tmp_path / "saved-report.txt"
+
+    main([
+        "analyze", str(carrier), "--no-exiftool",
+        "--report", str(report), "--text-report", str(text_report),
+    ])
+
+    output = capsys.readouterr().out
+    assert "Detected format: PNG" in output
+    assert "Selected plugin: Image Plugin" in output
+    assert "PNG FORENSIC ANALYSIS" not in output
+    assert "OVERALL ASSESSMENT" not in output
+    assert "Complete JSON report saved to:" in output
+    assert "Human-readable report saved to:" in output
+    assert report.is_file()
+    assert text_report.is_file()
+
+
+def test_analysis_full_report_can_be_requested_while_saving(tmp_path, capsys):
+    carrier = create_test_image(tmp_path / "full-report.png")
+    report = tmp_path / "full-report.json"
+
+    main(["analyze", str(carrier), "--no-exiftool", "--report", str(report), "--full-report"])
+
+    output = capsys.readouterr().out
+    assert "PNG FULL FORENSIC REPORT" in output
+    assert "Complete JSON report saved to:" in output
+
+
+def test_extract_supports_custom_filename_and_safe_repeated_extraction(tmp_path, capsys):
+    carrier = create_test_image(tmp_path / "carrier.png")
+    payload = tmp_path / "secret.txt"
+    payload.write_text("filename handling works", encoding="utf-8")
+    embedded = tmp_path / "embedded.png"
+    main(["embed", str(carrier), str(payload), "--output", str(embedded)])
+
+    output_dir = tmp_path / "extracted"
+    main([
+        "extract", str(embedded), "--output-dir", str(output_dir),
+        "--output-name", "renamed-message.txt",
+        "--carrier-dir", str(tmp_path / "carrier-copies"),
+    ])
+    custom = output_dir / "renamed-message.txt"
+    assert custom.is_file()
+    assert custom.read_text(encoding="utf-8") == "filename handling works"
+
+    main(["extract", str(embedded), "--output-dir", str(output_dir), "--carrier-dir", str(tmp_path / "carrier-copies")])
+    main(["extract", str(embedded), "--output-dir", str(output_dir), "--carrier-dir", str(tmp_path / "carrier-copies")])
+    default_first = output_dir / "secret.txt"
+    default_second = output_dir / "secret (2).txt"
+    assert default_first.is_file()
+    assert default_second.is_file()
+    assert default_first.read_bytes() == payload.read_bytes()
+    assert default_second.read_bytes() == payload.read_bytes()
+
+
+def test_extract_custom_filename_rejects_path_and_does_not_overwrite(tmp_path):
+    import pytest
+    from infosec_toolkit.core.payload_processor import PayloadProcessor
+
+    carrier = create_test_image(tmp_path / "carrier.png")
+    payload = tmp_path / "secret.txt"
+    payload.write_text("safe filename", encoding="utf-8")
+    embedded = tmp_path / "embedded.png"
+    PayloadProcessor.embed(carrier, payload, embedded)
+    output_dir = tmp_path / "extracted"
+
+    with pytest.raises(ValueError, match="simple name"):
+        PayloadProcessor.extract(embedded, output_dir, output_name="../outside.txt")
+
+    target = output_dir / "chosen.txt"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("keep existing", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        PayloadProcessor.extract(embedded, output_dir, output_name="chosen.txt")
+    assert target.read_text(encoding="utf-8") == "keep existing"
+
+
+def test_extract_keeps_carrier_and_recovered_payload_in_separate_dirs_and_avoids_merging(tmp_path, capsys):
+    import pytest
+
+    carrier = create_test_image(tmp_path / "carrier.png")
+    payload = tmp_path / "secret.txt"
+    payload.write_text("keep carrier and payload separate", encoding="utf-8")
+    embedded = tmp_path / "embedded-carrier.png"
+    main(["embed", str(carrier), str(payload), "--output", str(embedded)])
+
+    extracted_dir = tmp_path / "outputs" / "extracted"
+    carriers_dir = tmp_path / "outputs" / "carriers"
+
+    for _ in range(2):
+        main([
+            "extract", str(embedded),
+            "--output-dir", str(extracted_dir),
+            "--carrier-dir", str(carriers_dir),
+        ])
+
+    # Recovered payloads and carrier copies stay in separate directories.
+    assert (extracted_dir / "secret.txt").read_text(encoding="utf-8") == payload.read_text(encoding="utf-8")
+    assert (extracted_dir / "secret (2).txt").read_text(encoding="utf-8") == payload.read_text(encoding="utf-8")
+    assert (carriers_dir / "embedded-carrier.png").read_bytes() == embedded.read_bytes()
+    assert (carriers_dir / "embedded-carrier (2).png").read_bytes() == embedded.read_bytes()
+    assert not (extracted_dir / "embedded-carrier.png").exists()
+    assert not (carriers_dir / "secret.txt").exists()
+
+    # Nested/equal destinations are rejected rather than allowing one output tree to merge into the other.
+    exit_code = main([
+        "extract", str(embedded),
+        "--output-dir", str(tmp_path / "outputs"),
+        "--carrier-dir", str(tmp_path / "outputs" / "carriers"),
+    ])
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert "separate, non-overlapping directories" in captured.err
+    assert not (tmp_path / "outputs" / "secret (3).txt").exists()
+
+
+def test_extract_defaults_to_separate_extracted_and_carrier_folders(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    carrier = create_test_image(tmp_path / "carrier.png")
+    payload = tmp_path / "secret.txt"
+    payload.write_text("default folder separation", encoding="utf-8")
+    embedded = tmp_path / "embedded.png"
+    main(["embed", str(carrier), str(payload), "--output", str(embedded)])
+
+    main(["extract", str(embedded)])
+
+    recovered = tmp_path / "outputs" / "extracted" / "secret.txt"
+    carrier_copy = tmp_path / "outputs" / "carriers" / "embedded.png"
+    assert recovered.read_text(encoding="utf-8") == "default folder separation"
+    assert carrier_copy.read_bytes() == embedded.read_bytes()
+    # pathlib prints native separators, so normalise before asserting paths.
+    output = capsys.readouterr().out.replace("\\", "/")
+    assert "Carrier copy: outputs/carriers/embedded.png" in output
+    assert "Recovered file: outputs/extracted/secret.txt" in output
