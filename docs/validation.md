@@ -1,40 +1,56 @@
 # Validation record
 
-## Linux, 27 December 2026
+## Latest cross-platform automated validation
 
-Base commit `d5201de` plus the re-audit changes and the final completion fixes.
+Date: 29 December 2026
 
-```bash
-python -m compileall -q infosec_toolkit tests
-python -m pytest -q
-python -m infosec_toolkit --version
-```
+Commit: `b64be12` — `feat: finalise extraction workflow and sample organisation`
 
-- `compileall`: passed.
-- pytest on Python 3.12.3 and on Python 3.13: 335 passed, 0 failed, 0 skipped.
-- Version: `infosec-toolkit 1.0.0`.
-- Live ExifTool 12.76 on `samples/embedding/carriers/sample.png`: completed.
-- `demonstration.md` commands run, including plain and protected PNG and encrypted video round trips. The video input was generated from `sample.mkv`, because no `input-video.mp4` ships.
+GitHub Actions: [Run #7](https://github.com/26je0585/infosec-toolkit/actions/runs/52589449558)
 
-## Latest cross-platform CI run for sample/extraction reorganisation
+| Check | Ubuntu / Python 3.12 | Windows / Python 3.12 |
+|---|---:|---:|
+| Source and test compilation | Passed | Passed |
+| Full pytest suite | 341 passed | 341 passed |
+| CLI version check | Passed | Passed |
+| Overall workflow | Success | Success |
 
-Commit `0834093` (`feat: reorganize samples and improve extraction workflow`), GitHub Actions run [#5](https://github.com/26je0585/infosec-toolkit/actions/runs/52586516209):
+Test execution times:
+- Ubuntu: 33.28 seconds.
+- Windows: 35.32 seconds.
 
-- Ubuntu / Python 3.12: **341 passed**.
-- Windows / Python 3.12: **340 passed, 1 failed**. The failure was limited to a CLI test comparing POSIX `/` path strings against Windows `\` output; the extraction itself and both output files were correct.
-- This update normalises path separators in that test. Re-run both CI jobs after committing this correction before treating cross-platform validation as complete.
+Both operating systems completed the full automated test suite successfully.
 
-## Not verified
+## CLI extraction behaviour
 
-- **Microsoft Word** desktop and external **PDF viewer** checks.
+- Extraction defaults to `outputs/extracted`.
+- Carrier copies default to `outputs/carriers`.
+- Recovered payloads and carrier copies are kept in separate directories.
+- Existing files are not overwritten; numbered filenames are used for collisions.
+- `--output-name` allows a custom recovered filename, subject to filename validation.
+- `--require-encrypted` rejects unencrypted payloads.
 
+## Sample organisation
 
-## CLI usability follow-up
+- `samples/extraction/`: practice exercises 01–10.
+- `samples/analysis/`: forensic exercises 11–20.
+- `samples/embedding/carriers/`: original embedding carriers.
+- `samples/embedding/payloads/`: original embedding payloads.
+- `docs/practice/`: practice solutions and answer key.
 
-- Analysis report files (`--report` and/or `--text-report`) suppress the terminal report body by default. `--full-report` explicitly enables terminal report output when needed.
-- Extraction defaults to `outputs/extracted`. `--output-name` selects a safe simple filename. Repeated extraction with the embedded filename uses a numbered suffix instead of overwriting an existing file.
-- Sample challenges are organised under `samples/extraction/` (01–10), `samples/analysis/` (11–20), and `samples/embedding/` (original carriers and payloads).
-- The repository keeps the three requested sample categories and does not ship a separate clean-reference folder.
-- The CLI usability follow-up must be validated by running the local test suite and both platform CI jobs after applying this update.
+The repository does not ship a separate clean-reference sample folder.
 
-- Successful CLI extraction saves the recovered payload and a byte-for-byte copy of the source carrier in separate directories (`outputs/extracted/` and `outputs/carriers/` by default). Both use no-overwrite, numbered-name collision handling. The CLI copies one carrier file only; it does not merge directory trees. The CLI rejects equal or nested carrier/recovered output directories.
+## External application checks — not yet verified
+
+These checks are not covered by the automated pytest suite:
+
+- Microsoft Word desktop: opening and rendering the supplied DOCX sample.
+- An external PDF viewer: opening and rendering the supplied PDF samples.
+
+Do not treat these external application checks as passed until they have been performed manually.
+
+## Workflow maintenance
+
+The GitHub Actions workflow is being updated to Node.js 24-compatible action releases.
+
+After that workflow update is committed, run the automated checks again and confirm both operating-system jobs pass.

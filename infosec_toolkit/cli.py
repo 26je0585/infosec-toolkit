@@ -7,6 +7,7 @@ import shutil
 import sys
 from getpass import getpass
 from pathlib import Path
+from typing import Any
 
 from .core.exiftool_analyzer import ExifToolAnalyzer
 from .core.header_analyzer import HeaderAnalyzer
