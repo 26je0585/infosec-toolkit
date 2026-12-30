@@ -47,13 +47,14 @@ A Python command-line application for content-based media identification, forens
 
 ### Compact terminal reports
 
-Normal analysis prints a short report with:
+Normal analysis prints a focused terminal report with clearly separated sections:
 
-1. File identity and a small set of relevant format facts.
-2. A concise review-point list (indicators, warnings and analysis limits).
-3. A reminder that indicators require human interpretation.
+1. **File overview** — file identity and relevant format facts.
+2. **Flag candidates** — explicit `FLAG{...}` strings found in the analysed text and metadata fields. Candidates are indicators to verify, not proof by themselves.
+3. **Key findings** — review points such as appended data, its byte offset, and a short printable preview when the trailing content is safely readable.
+4. **Interpretation reminder** — indicators require human review and are not proof of concealment or tampering.
 
-It does **not** print full histograms, raw sample arrays, page text, or large per-frame structures. Save `--report report.json` for structured findings or `--text-report report.txt` for a readable file. When either report file is requested, the report body is not repeated in the terminal; only the detection/plugin summary and save confirmations are shown. Add `--full-report` to explicitly print the detailed report as well.
+The compact view avoids dumping full histograms, raw sample arrays, page text, and large per-frame structures. Save `--report report.json` for the complete structured findings or `--text-report report.txt` for a readable report. The compact findings summary remains visible in the terminal when either file is saved. Add `--full-report` when you explicitly want the detailed report printed in the terminal as well.
 
 ## Payload formats and protection
 

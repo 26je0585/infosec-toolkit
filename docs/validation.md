@@ -2,24 +2,21 @@
 
 ## Latest cross-platform automated validation
 
-Date: 29 December 2026
+Date: 30 December 2026
 
-Commit: `b64be12` — `feat: finalise extraction workflow and sample organisation`
+Commit: `331c76630897d0b76ec74f4f9d2734af4e2d9e50` — `docs: add final analysis report update`
 
-GitHub Actions: [Run #7](https://github.com/26je0585/infosec-toolkit/actions/runs/52589449558)
+GitHub Actions: [Run #9](https://github.com/26je0585/infosec-toolkit/actions/runs/52700350736)
 
 | Check | Ubuntu / Python 3.12 | Windows / Python 3.12 |
 |---|---:|---:|
+| Dependency installation | Passed | Passed |
 | Source and test compilation | Passed | Passed |
-| Full pytest suite | 341 passed | 341 passed |
+| Full pytest suite | Passed | Passed |
 | CLI version check | Passed | Passed |
 | Overall workflow | Success | Success |
 
-Test execution times:
-- Ubuntu: 33.28 seconds.
-- Windows: 35.32 seconds.
-
-Both operating systems completed the full automated test suite successfully.
+Both platform jobs completed successfully. The workflow uploaded a separate JUnit test report for each platform; consult those artifacts for detailed per-test results.
 
 ## CLI extraction behaviour
 
@@ -29,6 +26,15 @@ Both operating systems completed the full automated test suite successfully.
 - Existing files are not overwritten; numbered filenames are used for collisions.
 - `--output-name` allows a custom recovered filename, subject to filename validation.
 - `--require-encrypted` rejects unencrypted payloads.
+
+## Analysis report behaviour
+
+- Normal analysis prints a compact terminal report with file details, flag candidates and key findings.
+- Explicit `FLAG{...}` candidates are indicators to verify, not proof by themselves.
+- Appended-data findings can include a bounded printable preview and byte offset when the trailing data is safely readable.
+- `--report path.json` saves the complete structured analysis while the compact summary remains visible in the terminal.
+- `--text-report path.txt` saves a human-readable report.
+- `--full-report` requests the detailed terminal report.
 
 ## Sample organisation
 
@@ -49,8 +55,6 @@ These checks are not covered by the automated pytest suite:
 
 Do not treat these external application checks as passed until they have been performed manually.
 
-## Workflow maintenance
+## Workflow configuration
 
-The GitHub Actions workflow is being updated to Node.js 24-compatible action releases.
-
-After that workflow update is committed, run the automated checks again and confirm both operating-system jobs pass.
+The workflow runs on pushes, pull requests and manual dispatches. It tests Python 3.12 on Ubuntu and Windows, compiles the source and tests, runs the complete pytest suite, uploads a JUnit report for each platform, and verifies the CLI version. The workflow uses Node.js 24-compatible GitHub Actions releases and grants only `contents: read` permission.
