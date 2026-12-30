@@ -138,13 +138,13 @@ def _run_analysis(args: argparse.Namespace) -> dict[str, Any]:
             lambda: ExifToolAnalyzer().analyze(args.file),
         )
 
-    show_report_in_terminal = getattr(args, "full_report", False) or not (args.report or args.text_report)
-    if show_report_in_terminal:
-        print()
-        if getattr(args, "full_report", False):
-            print(render_full_report(findings, title=f"{detected_format.upper()} FULL FORENSIC REPORT"))
-        else:
-            print_compact_report(findings, title=f"{detected_format.upper()} FORENSIC ANALYSIS")
+    print()
+    if getattr(args, "full_report", False):
+        print(render_full_report(findings, title=f"{detected_format.upper()} FULL FORENSIC REPORT"))
+    else:
+        # Always show the focused findings section, even when saving full JSON/text.
+        # The exhaustive measurements remain available in the saved report.
+        print_compact_report(findings, title=f"{detected_format.upper()} FORENSIC ANALYSIS")
 
     if args.report:
         write_json_report(findings, args.report)

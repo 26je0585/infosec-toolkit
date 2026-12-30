@@ -29,6 +29,28 @@ class HeaderAnalyzer:
             "note": note,
         }
 
+    @staticmethod
+    def _read_printable_tail(file_path: Path, offset: int, limit: int = 512) -> str | None:
+        """Return a short UTF-8 printable tail, never an unbounded/binary dump."""
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            return None
+        size = file_path.stat().st_size - offset
+        if size <= 0 or size > limit:
+            return None
+        with file_path.open("rb") as stream:
+            stream.seek(offset)
+            raw = stream.read(size)
+        if len(raw) != size:
+            return None
+        try:
+            value = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        if not value or any(not (character.isprintable() or character in "\r\n\t") for character in value):
+            return None
+        value = value.strip()
+        return value or None
+
     def _check_png_end(self, file_path: Path) -> dict[str, Any]:
         file_size = file_path.stat().st_size
         png_signature = b"\x89PNG\r\n\x1a\n"
@@ -51,6 +73,7 @@ class HeaderAnalyzer:
                         "checked": True,
                         "detected": trailing_bytes > 0,
                         "appended_bytes": trailing_bytes,
+                        "offset_bytes": file.tell(),
                         "method": "PNG IEND chunk",
                         "note": (
                             "Bytes were found after the PNG end chunk."
@@ -118,6 +141,7 @@ class HeaderAnalyzer:
             "checked": True,
             "detected": declared_size < file_size,
             "appended_bytes": appended_bytes,
+            "offset_bytes": declared_size if declared_size < file_size else None,
             "method": method,
             "note": (
                 "The actual file is larger than its declared container size."
@@ -383,6 +407,13 @@ class HeaderAnalyzer:
                 "note": "Plain text has no standard container-size field.",
             }
             appended_data = self._check_text_end(file_path)
+
+        if isinstance(appended_data, dict) and appended_data.get("detected") is True:
+            appended_offset = appended_data.get("offset_bytes")
+            if isinstance(appended_offset, int) and not isinstance(appended_offset, bool):
+                text_preview = self._read_printable_tail(file_path, appended_offset)
+                if text_preview is not None:
+                    appended_data["text_preview"] = text_preview
 
         ascii_preview = "".join(
             chr(byte) if 32 <= byte <= 126 else "." for byte in header

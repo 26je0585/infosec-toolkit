@@ -1,6 +1,7 @@
 import zipfile
 
 import pytest
+from PIL import Image
 
 from infosec_toolkit.core.header_analyzer import HeaderAnalyzer
 
@@ -85,6 +86,21 @@ def test_pdf_detects_two_megabytes_of_appended_data(tmp_path):
     result = HeaderAnalyzer().analyze(path, "pdf")
     assert result["appended_data"]["detected"] is True
     assert result["appended_data"]["appended_bytes"] == 2 * 1024 * 1024 + 1
+
+
+def test_jpeg_printable_appended_text_is_available_for_key_findings(tmp_path):
+    path = tmp_path / "appended.jpg"
+    Image.new("RGB", (8, 8), (30, 60, 90)).save(path, format="JPEG")
+    flag = b"FLAG{jpeg_tail_12}"
+    with path.open("ab") as stream:
+        stream.write(flag)
+
+    result = HeaderAnalyzer().analyze(path, "jpeg")
+    appended = result["appended_data"]
+
+    assert appended["detected"] is True
+    assert appended["appended_bytes"] == len(flag)
+    assert appended["text_preview"] == flag.decode("ascii")
 
 
 def test_docx_detects_two_megabytes_of_appended_data(tmp_path):

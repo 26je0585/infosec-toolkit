@@ -52,6 +52,35 @@ def _first(mapping: dict[str, Any], *keys: str) -> Any:
     return None
 
 
+def _flag_candidates(data: Any) -> list[str]:
+    """Find explicit FLAG{...} strings in report text and metadata fields."""
+    pattern = re.compile(r"FLAG\{[^{}\r\n]{1,200}\}", re.IGNORECASE)
+    found: list[str] = []
+    seen: set[str] = set()
+    visited = 0
+
+    def visit(value: Any) -> None:
+        nonlocal visited
+        if visited >= 50_000:
+            return
+        visited += 1
+        if isinstance(value, str):
+            for match in pattern.findall(value):
+                candidate = sanitize_terminal_text(match)
+                if candidate not in seen:
+                    seen.add(candidate)
+                    found.append(candidate)
+        elif isinstance(value, dict):
+            for child in value.values():
+                visit(child)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                visit(child)
+
+    visit(data)
+    return found[:20]
+
+
 def _scan_findings(scan: Any) -> tuple[int, int, int]:
     """Return signature, toolkit-marker and printable-run counts in scan data."""
     if not isinstance(scan, dict):
@@ -145,6 +174,11 @@ def _review_points(data: dict[str, Any]) -> list[tuple[str, str]]:
                 detail = f" ({method})" if isinstance(method, str) and method else ""
                 note = str(appended.get("note") or "Inspect the trailing content.")
                 points.append(("REVIEW", f"Appended data detected{suffix}{detail}. {note}"))
+                preview = appended.get("text_preview")
+                if isinstance(preview, str) and preview.strip():
+                    offset = appended.get("offset_bytes")
+                    offset_note = f" at byte offset {offset:,}" if isinstance(offset, int) else ""
+                    points.append(("REVIEW", f"Readable appended text{offset_note}: {preview}"))
             elif appended.get("checked") is False:
                 points.append(("INFO", "Appended-data check was not performed: " + str(appended.get("note", "no supported end-marker check is available."))))
             elif appended.get("detected") is None and appended.get("checked") is True:
@@ -735,6 +769,7 @@ def build_compact_summary(data: dict[str, Any]) -> dict[str, Any]:
     return {
         "file_name": sanitize_terminal_text(data.get("file_name", "Unknown file")),
         "format": fmt,
+        "flag_candidates": _flag_candidates(data),
         "summary": summary,
         "assessment": coverage["assessment"],
         "checks_run": coverage["checks_run"],
@@ -752,10 +787,14 @@ def render_report(data: dict[str, Any], title: str = "FORENSIC ANALYSIS REPORT")
     summary = build_compact_summary(data)
     lines = [title.upper(), "=" * min(72, max(24, len(title))), ""]
     lines.append(f"File name  {summary['file_name']}")
-    lines.append("")
     label_width = max((len(k) for k, _ in summary["summary"]), default=12)
     for key, value in summary["summary"]:
         lines.append(f"{key:<{label_width}}  {value}")
+    lines.extend(["", "FLAG CANDIDATES", "---------------"])
+    if summary["flag_candidates"]:
+        lines.extend(f"  {candidate}" for candidate in summary["flag_candidates"])
+    else:
+        lines.append("No explicit FLAG{...} text was extracted from the analysed fields.")
     lines.extend([
         "",
         f"OVERALL ASSESSMENT  {summary['assessment']}",
@@ -763,7 +802,7 @@ def render_report(data: dict[str, Any], title: str = "FORENSIC ANALYSIS REPORT")
     ])
     if summary["not_run"]:
         lines.append("NOT RUN             " + ", ".join(summary["not_run"]))
-    lines.extend(["", "REVIEW POINTS", "--------------"])
+    lines.extend(["", "Key findings", "------------"])
     for severity, message in summary["review_points"]:
         lines.append(f"[{severity}] {message}")
     if summary["notes"]:
@@ -804,8 +843,16 @@ def print_compact_report(data: dict[str, Any], title: str = "FORENSIC ANALYSIS")
 
         console.print(Panel(Text(summary["file_name"], style="bold white"), title=f"[bold cyan]{title}[/bold cyan]", subtitle=f"[dim]{summary['format']}[/dim]", border_style="cyan", expand=False))
         console.print(table)
+        flag_table = Table(box=box.SIMPLE, show_header=False, expand=True, pad_edge=False)
+        flag_table.add_column("Flag candidate", style="bold green", overflow="fold")
+        if summary["flag_candidates"]:
+            for candidate in summary["flag_candidates"]:
+                flag_table.add_row(candidate)
+        else:
+            flag_table.add_row("No explicit FLAG{...} text was extracted from the analysed fields.")
+        console.print(Panel(flag_table, title="[bold]Flag candidates[/bold]", border_style="green" if summary["flag_candidates"] else "cyan", expand=True))
         assessment_border = "yellow" if any(level == "REVIEW" for level, _ in summary["review_points"]) else "green"
-        console.print(Panel(review, title="[bold]Review points[/bold]", border_style=assessment_border, expand=True))
+        console.print(Panel(review, title="[bold]Key findings[/bold]", border_style=assessment_border, expand=True))
         console.print("[dim]Indicators guide human review; they are not proof of concealment or tampering.[/dim]")
     except ImportError:
         print(render_report(data, title=title))

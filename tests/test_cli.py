@@ -168,12 +168,40 @@ def test_analysis_saved_report_suppresses_terminal_report_body(tmp_path, capsys)
     output = capsys.readouterr().out
     assert "Detected format: PNG" in output
     assert "Selected plugin: Image Plugin" in output
-    assert "PNG FORENSIC ANALYSIS" not in output
-    assert "OVERALL ASSESSMENT" not in output
+    assert "PNG FORENSIC ANALYSIS" in output
+    assert "Key findings" in output
+    assert "FULL FORENSIC REPORT" not in output
     assert "Complete JSON report saved to:" in output
     assert "Human-readable report saved to:" in output
     assert report.is_file()
     assert text_report.is_file()
+
+
+def test_compact_report_has_separate_flag_and_key_findings_sections():
+    from infosec_toolkit.core.reporting import render_report
+
+    data = {
+        "file_name": "12_jpeg_appended.jpg",
+        "format": "jpeg",
+        "file_size_bytes": 5058,
+        "header_analysis": {
+            "appended_data": {
+                "checked": True,
+                "detected": True,
+                "appended_bytes": 18,
+                "offset_bytes": 5040,
+                "text_preview": "FLAG{jpeg_tail_12}",
+                "method": "JPEG EOI marker",
+                "note": "Non-whitespace bytes follow the final JPEG EOI marker.",
+            }
+        },
+    }
+
+    output = render_report(data)
+    assert "FLAG CANDIDATES" in output
+    assert "FLAG{jpeg_tail_12}" in output
+    assert "Key findings" in output
+    assert "Readable appended text at byte offset 5,040" in output
 
 
 def test_analysis_full_report_can_be_requested_while_saving(tmp_path, capsys):
